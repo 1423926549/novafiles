@@ -1,5 +1,8 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import type {
+  ArchiveFormat,
+  ArchiveListing,
+  ArchiveOpResult,
   BatchRenamePair,
   BatchRenameResult,
   DirSnapshot,
@@ -72,6 +75,28 @@ export const api = {
     invoke<void>("open_in_terminal", { path }),
   revealInExplorer: (path: string) =>
     invoke<void>("reveal_in_explorer", { path }),
+  listArchive: (archivePath: string) =>
+    invoke<ArchiveListing>("list_archive", { archivePath }),
+  extractArchive: (
+    archivePath: string,
+    destDir: string,
+    selectedPaths?: string[]
+  ) =>
+    invoke<ArchiveOpResult>("extract_archive", {
+      archivePath,
+      destDir,
+      selectedPaths,
+    }),
+  extractArchiveEntryToTemp: (archivePath: string, entryPath: string) =>
+    invoke<string>("extract_archive_entry_to_temp", {
+      archivePath,
+      entryPath,
+    }),
+  compressEntries: (
+    sources: string[],
+    outputPath: string,
+    format: ArchiveFormat
+  ) => invoke<ArchiveOpResult>("compress_entries", { sources, outputPath, format }),
 };
 
 export function toAssetUrl(filePath: string): string {
@@ -213,6 +238,37 @@ export function suggestUniqueName(
     if (!existing.has(candidate.toLowerCase())) return candidate;
   }
   return baseName;
+}
+
+export function isArchiveFile(
+  entry: Pick<FileEntry, "isDir" | "name" | "ext">
+): boolean {
+  if (entry.isDir) return false;
+  const lower = entry.name.toLowerCase();
+  return [
+    ".zip",
+    ".7z",
+    ".rar",
+    ".tar",
+    ".tar.gz",
+    ".tgz",
+    ".tar.bz2",
+    ".tbz2",
+    ".tar.xz",
+    ".txz",
+    ".tar.zst",
+  ].some((ext) => lower.endsWith(ext));
+}
+
+export function getArchiveStem(filename: string): string {
+  const lower = filename.toLowerCase();
+  for (const compound of [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"]) {
+    if (lower.endsWith(compound)) {
+      return filename.slice(0, -compound.length) || filename;
+    }
+  }
+  const dot = filename.lastIndexOf(".");
+  return dot > 0 ? filename.slice(0, dot) : filename;
 }
 
 export function kindLabel(entry: Pick<FileEntry, "isDir" | "kind" | "ext">): string {

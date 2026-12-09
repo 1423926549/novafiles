@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArchiveModal } from "./components/ArchiveModal";
 import {
   BatchRenameModal,
 } from "./components/BatchRenameModal";
@@ -11,6 +12,7 @@ import {
   type PaletteCommand,
 } from "./components/CommandPalette";
 import { CommonFoldersModal } from "./components/CommonFoldersModal";
+import { CompressModal } from "./components/CompressModal";
 import { ContextMenu, type ContextMenuState } from "./components/ContextMenu";
 import { DisplaySettingsPopover } from "./components/DisplaySettingsPopover";
 import { FilePane } from "./components/FilePane";
@@ -28,8 +30,11 @@ import {
 } from "./components/UpdateModal";
 import {
   api,
+  formatBytes,
+  getArchiveStem,
   getFolderTitle,
   getParentPath,
+  isArchiveFile,
   NEW_FILE_PRESETS,
   suggestUniqueName,
   THIS_PC,
@@ -185,6 +190,8 @@ export function App() {
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [commandOpen, setCommandOpen] = useState(false);
   const [batchTargets, setBatchTargets] = useState<FileEntry[] | null>(null);
+  const [archiveViewPath, setArchiveViewPath] = useState<string | null>(null);
+  const [compressTargets, setCompressTargets] = useState<FileEntry[] | null>(null);
   const [inputDialog, setInputDialog] = useState<{
     title: string;
     initialValue: string;
@@ -709,6 +716,8 @@ export function App() {
         loadPaneDirectory(activeTab.id, paneIdx, entry.path, {
           clearAnalyzer: true,
         });
+      } else if (isArchiveFile(entry)) {
+        setArchiveViewPath(entry.path);
       } else {
         try {
           await api.openWithDefault(entry.path);
@@ -982,6 +991,127 @@ export function App() {
     setBatchTargets(targets);
   }, [activePane.entries, pushToast, selectedEntries]);
 
+  const handleExtractHere = useCallback(
+    async (entry: FileEntry) => {
+      try {
+        pushToast(`正在解压「${entry.name}」...`);
+        const res = await api.extractArchive(entry.path, entry.parentPath);
+        pushToast(
+          `已解压 ${res.processedCount} 个文件到当前目录 (${res.elapsedMs.toFixed(0)} ms)`,
+          "success"
+        );
+        refreshActivePane();
+      } catch (err) {
+        pushToast(`解压失败: ${String(err)}`, "error");
+      }
+    },
+    [pushToast, refreshActivePane]
+  );
+
+  const handleExtractToSubfolder = useCallback(
+    async (entry: FileEntry) => {
+      const destDir = `${entry.parentPath.replace(/\\+$/, "")}\\${getArchiveStem(entry.name)}`;
+      try {
+        pushToast(`正在解压到「${getArchiveStem(entry.name)}」...`);
+        const res = await api.extractArchive(entry.path, destDir);
+        pushToast(
+          `已解压 ${res.processedCount} 个文件 (${res.elapsedMs.toFixed(0)} ms)`,
+          "success"
+        );
+        refreshActivePane();
+      } catch (err) {
+        pushToast(`解压失败: ${String(err)}`, "error");
+      }
+    },
+    [pushToast, refreshActivePane]
+  );
+
+  const handleExtractToPicked = useCallback(
+    async (entry: FileEntry) => {
+      try {
+        const picked = await api.pickFolder("选择解压目标目录");
+        if (!picked) return;
+        pushToast(`正在解压「${entry.name}」...`);
+        const res = await api.extractArchive(entry.path, picked);
+        pushToast(
+          `已解压 ${res.processedCount} 个文件到 ${picked}`,
+          "success"
+        );
+        refreshActivePane();
+      } catch (err) {
+        pushToast(`解压失败: ${String(err)}`, "error");
+      }
+    },
+    [pushToast, refreshActivePane]
+  );
+
+  const resolveArchiveSources = useCallback(
+    (fallbackEntry?: FileEntry): FileEntry[] => {
+      if (fallbackEntry) {
+        if (
+          selectedEntries.length > 0 &&
+          selectedEntries.some((s) => s.path === fallbackEntry.path)
+        ) {
+          return selectedEntries;
+        }
+        return [fallbackEntry];
+      }
+      return selectedEntries;
+    },
+    [selectedEntries]
+  );
+
+  const handleOpenCompressModal = useCallback(
+    (fallbackEntry?: FileEntry) => {
+      const targets = resolveArchiveSources(fallbackEntry);
+      if (targets.length === 0) {
+        pushToast("请先选择要压缩的文件或文件夹");
+        return;
+      }
+      setCompressTargets(targets);
+    },
+    [pushToast, resolveArchiveSources]
+  );
+
+  const handleQuickZip = useCallback(
+    async (fallbackEntry?: FileEntry) => {
+      const targets = resolveArchiveSources(fallbackEntry);
+      if (targets.length === 0) {
+        pushToast("请先选择要压缩的文件或文件夹");
+        return;
+      }
+      const parentDir =
+        activePane.path !== THIS_PC ? activePane.path : targets[0].parentPath;
+      const stem =
+        targets.length === 1
+          ? targets[0].isDir
+            ? targets[0].name
+            : getArchiveStem(targets[0].name)
+          : getFolderTitle(parentDir) || "归档";
+      const fileName = suggestUniqueName(
+        `${stem}.zip`,
+        activePane.entries.map((e) => e.name)
+      );
+      const outPath = `${parentDir.replace(/\\+$/, "")}\\${fileName}`;
+      try {
+        pushToast(`正在压缩生成「${fileName}」...`);
+        const res = await api.compressEntries(
+          targets.map((t) => t.path),
+          outPath,
+          "zip"
+        );
+        pushToast(
+          `压缩完成：${fileName}（${res.processedCount} 个文件，原始 ${formatBytes(res.totalBytes)}）`,
+          "success"
+        );
+        refreshActivePane();
+      } catch (err) {
+        pushToast(`压缩失败: ${String(err)}`, "error");
+      }
+    },
+    [activePane.entries, activePane.path, pushToast, refreshActivePane, resolveArchiveSources]
+  );
+
   const handleNewTab = useCallback((initialPath = THIS_PC) => {
     const id = `tab-${Date.now()}`;
     const title =
@@ -1042,6 +1172,27 @@ export function App() {
       switch (action) {
           case "open":
             await handleOpenEntry(activeTab.activePaneIdx, entry);
+            break;
+          case "view-archive":
+            setArchiveViewPath(entry.path);
+            break;
+          case "open-default":
+            api.openWithDefault(entry.path).catch((e) => pushToast(String(e), "error"));
+            break;
+          case "extract-here":
+            await handleExtractHere(entry);
+            break;
+          case "extract-folder":
+            await handleExtractToSubfolder(entry);
+            break;
+          case "extract-to":
+            await handleExtractToPicked(entry);
+            break;
+          case "compress-dialog":
+            handleOpenCompressModal(entry);
+            break;
+          case "compress-zip-quick":
+            await handleQuickZip(entry);
             break;
           case "open-with-dialog":
             api.openWithDialog(entry.path).catch((e) => pushToast(String(e), "error"));
@@ -1209,9 +1360,14 @@ export function App() {
       activeTab.id,
       handleCreateFile,
       handleCreateFolder,
+      handleExtractHere,
+      handleExtractToPicked,
+      handleExtractToSubfolder,
       handleNewTab,
+      handleOpenCompressModal,
       handleOpenEntry,
       handlePaste,
+      handleQuickZip,
       handleRenameEntry,
       handleToggleSplit,
       handleTransferToOtherPane,
@@ -1811,6 +1967,8 @@ export function App() {
             pushToast(`已复制路径: ${entry.path}`);
           }}
           onToggleFavorite={toggleFavorite}
+          onViewArchive={(entry) => setArchiveViewPath(entry.path)}
+          onExtractArchive={(entry) => handleExtractToSubfolder(entry)}
         />
       </div>
 
@@ -1867,6 +2025,40 @@ export function App() {
           } else {
             pushToast(`已批量重命名 ${count} 项`, "success");
           }
+          refreshActivePane();
+        }}
+      />
+
+      <ArchiveModal
+        open={Boolean(archiveViewPath)}
+        archivePath={archiveViewPath}
+        onClose={() => setArchiveViewPath(null)}
+        onExtracted={(destDir, res) => {
+          pushToast(
+            `已解压 ${res.processedCount} 个文件到 ${destDir}`,
+            "success"
+          );
+          refreshActivePane();
+        }}
+        onError={(msg) => pushToast(msg, "error")}
+        onInfo={(msg) => pushToast(msg, "info")}
+      />
+
+      <CompressModal
+        open={Boolean(compressTargets)}
+        sources={compressTargets || []}
+        defaultDir={
+          activePane.path !== THIS_PC
+            ? activePane.path
+            : compressTargets?.[0]?.parentPath || ""
+        }
+        existingNames={activePane.entries.map((e) => e.name)}
+        onClose={() => setCompressTargets(null)}
+        onCompressed={(res) => {
+          pushToast(
+            `已生成压缩包（共 ${res.processedCount} 个文件，${res.elapsedMs.toFixed(0)} ms）`,
+            "success"
+          );
           refreshActivePane();
         }}
       />

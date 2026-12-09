@@ -204,3 +204,35 @@ export interface DisplaySettings {
   fontSize: number;
   iconSize: number;
 }
+
+export type ArchiveFormat = "zip" | "tar.gz" | "tar";
+
+export interface ArchiveEntry {
+  path: string;
+  name: string;
+  parentDir: string;
+  isDir: boolean;
+  size: number;
+  compressedSize: number;
+  modifiedStr: string;
+  ext: string;
+  kind: EntryKind;
+}
+
+export interface ArchiveListing {
+  archivePath: string;
+  archiveName: string;
+  format: string;
+  totalEntries: number;
+  totalUncompressed: number;
+  archiveSize: number;
+  entries: ArchiveEntry[];
+  elapsedMs: number;
+}
+
+export interface ArchiveOpResult {
+  outputPath: string;
+  processedCount: number;
+  totalBytes: number;
+  elapsedMs: number;
+}

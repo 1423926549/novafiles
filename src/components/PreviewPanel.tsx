@@ -1,6 +1,8 @@
 import {
   Copy,
   ExternalLink,
+  FileArchive,
+  FolderDown,
   FolderSearch,
   Loader2,
   Sparkles,
@@ -9,7 +11,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { api, formatBytes, kindLabel, toAssetUrl } from "../lib/api";
+import { api, formatBytes, isArchiveFile, kindLabel, toAssetUrl } from "../lib/api";
 import { EntryIcon } from "../lib/fileIcons";
 import type {
   FileEntry,
@@ -28,6 +30,8 @@ interface PreviewPanelProps {
   onRevealExplorer: (entry: FileEntry) => void;
   onCopyPath: (entry: FileEntry) => void;
   onToggleFavorite: (entry: FileEntry) => void;
+  onViewArchive?: (entry: FileEntry) => void;
+  onExtractArchive?: (entry: FileEntry) => void;
 }
 
 export function PreviewPanel({
@@ -41,6 +45,8 @@ export function PreviewPanel({
   onRevealExplorer,
   onCopyPath,
   onToggleFavorite,
+  onViewArchive,
+  onExtractArchive,
 }: PreviewPanelProps) {
   const [textPreview, setTextPreview] = useState<TextPreview | null>(null);
   const [folderStats, setFolderStats] = useState<SpaceAnalysis | null>(null);
@@ -392,6 +398,32 @@ export function PreviewPanel({
                   <FolderSearch className="w-3.5 h-3.5" />
                   <span>定位文件</span>
                 </button>
+              )}
+              {!entry.isDir && isArchiveFile(entry) && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onViewArchive?.(entry)}
+                    className="col-span-2 py-2 px-2.5 rounded-lg border fm-hover flex items-center justify-center gap-1.5 font-medium transition"
+                    style={{
+                      borderColor: "var(--fm-accent)",
+                      background: "var(--fm-accent-soft)",
+                      color: "var(--fm-accent)",
+                    }}
+                  >
+                    <FileArchive className="w-3.5 h-3.5" />
+                    <span>弹窗查看压缩包内容</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onExtractArchive?.(entry)}
+                    className="col-span-2 py-2 px-2.5 rounded-lg border fm-hover flex items-center justify-center gap-1.5 transition"
+                    style={{ borderColor: "var(--fm-border)" }}
+                  >
+                    <FolderDown className="w-3.5 h-3.5 text-emerald-500" />
+                    <span>解压到同名目录</span>
+                  </button>
+                </>
               )}
               {!entry.isDir && (
                 <button

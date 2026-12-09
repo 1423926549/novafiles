@@ -49,8 +49,8 @@ pub fn classify_kind(ext: &str, is_dir: bool) -> &'static str {
         "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "wma" | "opus" => "audio",
         "md" | "markdown" | "txt" | "pdf" | "doc" | "docx" | "xls" | "xlsx" | "csv" | "ppt"
         | "pptx" | "rtf" | "log" => "doc",
-        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "iso" | "exe" | "msi"
-        | "parquet" => "archive",
+        "zip" | "rar" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "tbz2" | "xz" | "txz" | "zst"
+        | "iso" | "exe" | "msi" | "parquet" => "archive",
         _ => "other",
     }
 }

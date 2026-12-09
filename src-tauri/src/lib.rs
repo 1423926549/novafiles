@@ -1,3 +1,4 @@
+mod archive_ops;
 mod fs_ops;
 mod icon_extract;
 mod models;
@@ -6,8 +7,8 @@ mod space_analyzer;
 mod win_drives;
 
 use models::{
-    BatchRenamePair, BatchRenameResult, DirSnapshot, DriveInfo, FileEntry, OpenWithApp,
-    QuickFolder, SearchResult, SpaceAnalysis, SpaceChild, TextPreview,
+    ArchiveListing, ArchiveOpResult, BatchRenamePair, BatchRenameResult, DirSnapshot, DriveInfo,
+    FileEntry, OpenWithApp, QuickFolder, SearchResult, SpaceAnalysis, SpaceChild, TextPreview,
 };
 use space_analyzer::SpaceState;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -235,6 +236,51 @@ async fn reveal_in_explorer(path: String) -> Result<(), String> {
         .map_err(|e| format!("任务调度失败: {e}"))?
 }
 
+#[tauri::command]
+async fn list_archive(archive_path: String) -> Result<ArchiveListing, String> {
+    tauri::async_runtime::spawn_blocking(move || archive_ops::list_archive(archive_path))
+        .await
+        .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+async fn extract_archive(
+    archive_path: String,
+    dest_dir: String,
+    selected_paths: Option<Vec<String>>,
+) -> Result<ArchiveOpResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        archive_ops::extract_archive(archive_path, dest_dir, selected_paths)
+    })
+    .await
+    .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+async fn extract_archive_entry_to_temp(
+    archive_path: String,
+    entry_path: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        archive_ops::extract_archive_entry_to_temp(archive_path, entry_path)
+    })
+    .await
+    .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+async fn compress_entries(
+    sources: Vec<String>,
+    output_path: String,
+    format: String,
+) -> Result<ArchiveOpResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        archive_ops::compress_entries(sources, output_path, format)
+    })
+    .await
+    .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -292,7 +338,11 @@ pub fn run() {
             open_with_app,
             open_with_dialog,
             open_in_terminal,
-            reveal_in_explorer
+            reveal_in_explorer,
+            list_archive,
+            extract_archive,
+            extract_archive_entry_to_temp,
+            compress_entries
         ])
         .run(tauri::generate_context!())
         .expect("error while running NovaFiles");

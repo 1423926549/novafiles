@@ -150,3 +150,39 @@ pub struct OpenWithApp {
     pub command: String,
     pub icon_data_url: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveEntry {
+    pub path: String,
+    pub name: String,
+    pub parent_dir: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub compressed_size: u64,
+    pub modified_str: String,
+    pub ext: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveListing {
+    pub archive_path: String,
+    pub archive_name: String,
+    pub format: String,
+    pub total_entries: usize,
+    pub total_uncompressed: u64,
+    pub archive_size: u64,
+    pub entries: Vec<ArchiveEntry>,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveOpResult {
+    pub output_path: String,
+    pub processed_count: usize,
+    pub total_bytes: u64,
+    pub elapsed_ms: f64,
+}

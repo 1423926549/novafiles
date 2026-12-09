@@ -7,7 +7,9 @@ import {
   Copy,
   ExternalLink,
   Eye,
+  FileArchive,
   FilePlus2,
+  FolderDown,
   FolderOpen,
   FolderPlus,
   FolderSearch,
@@ -16,6 +18,7 @@ import {
   Link,
   List,
   ListChecks,
+  PackagePlus,
   Pencil,
   PieChart,
   Pin,
@@ -28,7 +31,12 @@ import {
   Trash2,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, NEW_FILE_PRESETS } from "../lib/api";
+import {
+  api,
+  getArchiveStem,
+  isArchiveFile,
+  NEW_FILE_PRESETS,
+} from "../lib/api";
 import type {
   DriveInfo,
   FileEntry,
@@ -183,6 +191,8 @@ export function ContextMenu({
 
   if (menu.kind === "entry") {
     const { entry } = menu;
+    const isArchive = isArchiveFile(entry);
+    const archiveStem = isArchive ? getArchiveStem(entry.name) : "";
     const rows: Array<
       | { sep: true }
       | {
@@ -193,10 +203,20 @@ export function ContextMenu({
           danger?: boolean;
         }
     > = [
+      ...(isArchive
+        ? [
+            {
+              id: "view-archive",
+              label: "查看压缩包内容",
+              kbd: "Enter",
+              icon: <FileArchive className="w-4 h-4 text-orange-500" />,
+            },
+          ]
+        : []),
       {
-        id: "open",
+        id: isArchive ? "open-default" : "open",
         label: entry.isDir ? "打开" : "默认程序打开",
-        kbd: "Enter",
+        kbd: isArchive ? undefined : "Enter",
         icon: entry.isDir ? (
           <FolderOpen className="w-4 h-4 text-amber-500" />
         ) : (
@@ -243,6 +263,37 @@ export function ContextMenu({
             },
           ]
         : []),
+      { sep: true },
+      ...(isArchive
+        ? [
+            {
+              id: "extract-here",
+              label: "解压到当前文件夹",
+              icon: <FolderDown className="w-4 h-4 text-emerald-500" />,
+            },
+            {
+              id: "extract-folder",
+              label: `解压到 "${archiveStem}\\"`,
+              icon: <FolderDown className="w-4 h-4 text-sky-500" />,
+            },
+            {
+              id: "extract-to",
+              label: "解压到指定目录...",
+              icon: <FolderOpen className="w-4 h-4" />,
+            },
+            { sep: true as const },
+          ]
+        : []),
+      {
+        id: "compress-dialog",
+        label: "添加到压缩包...",
+        icon: <PackagePlus className="w-4 h-4 text-orange-500" />,
+      },
+      {
+        id: "compress-zip-quick",
+        label: "快速压缩为 .zip",
+        icon: <FileArchive className="w-4 h-4 text-amber-500" />,
+      },
       { sep: true },
       {
         id: "batch-rename",
@@ -371,7 +422,7 @@ export function ContextMenu({
             </button>
           );
 
-          if (item.id === "open" && !entry.isDir) {
+          if ((item.id === "open" || item.id === "open-default") && !entry.isDir) {
             return (
               <div key="open-with-group">
                 {rowBtn}
