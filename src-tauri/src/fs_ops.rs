@@ -1,17 +1,17 @@
 use crate::models::{
-    BatchRenamePair, BatchRenameResult, DirSnapshot, FileEntry, SearchProgress, SearchResult,
-    TextPreview,
+    BatchRenamePair, BatchRenameResult, DirSnapshot, FileEntry, FileOpProgress, SearchProgress,
+    SearchResult, TextPreview,
 };
 use chrono::{DateTime, Local};
 use jwalk::WalkDir;
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
@@ -546,18 +546,184 @@ fn unique_dest_path(dest_dir: &Path, file_name: &str, is_dir: bool) -> PathBuf {
     candidate
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+fn emit_file_op<F: FnMut(FileOpProgress)>(
+    on_progress: &mut Option<F>,
+    op_id: u64,
+    kind: &str,
+    phase: &str,
+    current_name: &str,
+    completed_items: usize,
+    total_items: usize,
+    completed_bytes: u64,
+    total_bytes: u64,
+    indeterminate: bool,
+    started: Instant,
+    cancelled: bool,
+    done: bool,
+) {
+    if let Some(cb) = on_progress.as_mut() {
+        cb(FileOpProgress {
+            op_id,
+            kind: kind.to_string(),
+            phase: phase.to_string(),
+            current_name: current_name.to_string(),
+            completed_items,
+            total_items,
+            completed_bytes,
+            total_bytes,
+            indeterminate,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            cancelled,
+            done,
+        });
+    }
+}
+
+fn entry_display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string_lossy().to_string())
+}
+
+fn copy_file_chunked<F: FnMut(FileOpProgress)>(
+    src: &Path,
+    dst: &Path,
+    op_id: u64,
+    kind: &str,
+    phase: &str,
+    current_name: &str,
+    completed_items: usize,
+    total_items: usize,
+    completed_bytes: &mut u64,
+    total_bytes: u64,
+    started: Instant,
+    last_emit: &mut Instant,
+    cancel: &AtomicBool,
+    on_progress: &mut Option<F>,
+) -> Result<(), String> {
+    let mut reader = File::open(src).map_err(|e| format!("读取源文件失败: {e}"))?;
+    let mut writer = File::create(dst).map_err(|e| format!("创建目标文件失败: {e}"))?;
+    let mut buf = vec![0u8; 1024 * 1024];
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            drop(writer);
+            let _ = fs::remove_file(dst);
+            return Err("__CANCELLED__".to_string());
+        }
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("读取文件失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("写入文件失败: {e}"))?;
+        *completed_bytes += n as u64;
+
+        if last_emit.elapsed() >= Duration::from_millis(80) {
+            emit_file_op(
+                on_progress,
+                op_id,
+                kind,
+                phase,
+                current_name,
+                completed_items,
+                total_items,
+                *completed_bytes,
+                total_bytes,
+                false,
+                started,
+                false,
+                false,
+            );
+            *last_emit = Instant::now();
+        }
+    }
+    Ok(())
+}
+
+fn collect_copy_stats(src: &Path, items: &mut usize, bytes: &mut u64) {
+    let Ok(meta) = fs::symlink_metadata(src) else {
+        return;
+    };
+    if meta.is_file() {
+        *items += 1;
+        *bytes += meta.len();
+    } else if meta.is_dir() && !meta.file_type().is_symlink() {
+        let Ok(rd) = fs::read_dir(src) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            collect_copy_stats(&entry.path(), items, bytes);
+        }
+    }
+}
+
+fn copy_dir_recursive_with_progress<F: FnMut(FileOpProgress)>(
+    src: &Path,
+    dst: &Path,
+    op_id: u64,
+    kind: &str,
+    phase: &str,
+    completed_items: &mut usize,
+    total_items: usize,
+    completed_bytes: &mut u64,
+    total_bytes: u64,
+    started: Instant,
+    last_emit: &mut Instant,
+    cancel: &AtomicBool,
+    on_progress: &mut Option<F>,
+) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("__CANCELLED__".to_string());
+    }
     fs::create_dir_all(dst).map_err(|e| format!("创建目标目录失败: {e}"))?;
     let entries = fs::read_dir(src).map_err(|e| format!("读取源目录失败: {e}"))?;
     for entry_res in entries {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("__CANCELLED__".to_string());
+        }
         let entry = entry_res.map_err(|e| format!("遍历目录失败: {e}"))?;
         let src_child = entry.path();
         let dst_child = dst.join(entry.file_name());
         let ft = entry.file_type().map_err(|e| format!("读取类型失败: {e}"))?;
-        if ft.is_dir() {
-            copy_dir_recursive(&src_child, &dst_child)?;
-        } else {
-            fs::copy(&src_child, &dst_child).map_err(|e| format!("复制文件失败: {e}"))?;
+        if ft.is_dir() && !ft.is_symlink() {
+            copy_dir_recursive_with_progress(
+                &src_child,
+                &dst_child,
+                op_id,
+                kind,
+                phase,
+                completed_items,
+                total_items,
+                completed_bytes,
+                total_bytes,
+                started,
+                last_emit,
+                cancel,
+                on_progress,
+            )?;
+        } else if ft.is_file() {
+            let cur_name = entry.file_name().to_string_lossy().to_string();
+            copy_file_chunked(
+                &src_child,
+                &dst_child,
+                op_id,
+                kind,
+                phase,
+                &cur_name,
+                *completed_items,
+                total_items,
+                completed_bytes,
+                total_bytes,
+                started,
+                last_emit,
+                cancel,
+                on_progress,
+            )?;
+            *completed_items += 1;
         }
     }
     Ok(())
@@ -569,46 +735,231 @@ fn is_same_or_descendant(src: &Path, dest_dir: &Path) -> bool {
     d == s || d.starts_with(&format!("{s}\\"))
 }
 
-pub fn copy_entries(sources: Vec<String>, dest_dir: String) -> Result<usize, String> {
+pub fn copy_entries_with_progress<F: FnMut(FileOpProgress)>(
+    sources: Vec<String>,
+    dest_dir: String,
+    op_id: u64,
+    cancel: &AtomicBool,
+    mut on_progress: Option<F>,
+) -> Result<usize, String> {
+    let started = Instant::now();
+    let mut last_emit = Instant::now();
     let norm_dest = normalize_path(&dest_dir);
     let dest = Path::new(&norm_dest);
     if !dest.is_dir() {
         return Err(format!("目标目录不存在: {norm_dest}"));
     }
-    let mut count = 0usize;
+
+    let mut total_items = 0usize;
+    let mut total_bytes = 0u64;
+    let mut valid_sources = Vec::with_capacity(sources.len());
     for raw_src in sources {
         let norm_src = normalize_path(&raw_src);
-        let src = Path::new(&norm_src);
+        let src = PathBuf::from(&norm_src);
         if !src.exists() {
             return Err(format!("源路径不存在: {norm_src}"));
         }
-        if src.is_dir() && is_same_or_descendant(src, dest) {
+        if src.is_dir() && is_same_or_descendant(&src, dest) {
             return Err(format!("无法将文件夹复制到其自身或子目录中: {norm_src}"));
         }
-        let name = src
-            .file_name()
-            .ok_or_else(|| format!("无效文件名: {norm_src}"))?
-            .to_string_lossy()
-            .to_string();
-        let target = unique_dest_path(dest, &name, src.is_dir());
-        if src.is_dir() {
-            copy_dir_recursive(src, &target)?;
-        } else {
-            fs::copy(src, &target).map_err(|e| format!("复制文件失败: {e}"))?;
-        }
-        count += 1;
+        collect_copy_stats(&src, &mut total_items, &mut total_bytes);
+        valid_sources.push(src);
     }
-    Ok(count)
+    let total_items_disp = total_items.max(valid_sources.len());
+
+    emit_file_op(
+        &mut on_progress,
+        op_id,
+        "copy",
+        "正在复制文件",
+        valid_sources
+            .first()
+            .map(|p| entry_display_name(p))
+            .unwrap_or_default()
+            .as_str(),
+        0,
+        total_items_disp,
+        0,
+        total_bytes,
+        false,
+        started,
+        false,
+        false,
+    );
+
+    let mut completed_items = 0usize;
+    let mut completed_bytes = 0u64;
+    let mut top_count = 0usize;
+
+    for src in &valid_sources {
+        if cancel.load(Ordering::Relaxed) {
+            emit_file_op(
+                &mut on_progress,
+                op_id,
+                "copy",
+                "已取消复制",
+                &entry_display_name(src),
+                completed_items,
+                total_items_disp,
+                completed_bytes,
+                total_bytes,
+                false,
+                started,
+                true,
+                true,
+            );
+            return Ok(top_count);
+        }
+        let name = entry_display_name(src);
+        let target = unique_dest_path(dest, &name, src.is_dir());
+        let step_res = if src.is_dir() {
+            copy_dir_recursive_with_progress(
+                src,
+                &target,
+                op_id,
+                "copy",
+                "正在复制文件",
+                &mut completed_items,
+                total_items_disp,
+                &mut completed_bytes,
+                total_bytes,
+                started,
+                &mut last_emit,
+                cancel,
+                &mut on_progress,
+            )
+        } else {
+            let r = copy_file_chunked(
+                src,
+                &target,
+                op_id,
+                "copy",
+                "正在复制文件",
+                &name,
+                completed_items,
+                total_items_disp,
+                &mut completed_bytes,
+                total_bytes,
+                started,
+                &mut last_emit,
+                cancel,
+                &mut on_progress,
+            );
+            if r.is_ok() {
+                completed_items += 1;
+            }
+            r
+        };
+
+        if let Err(e) = step_res {
+            if e == "__CANCELLED__" {
+                emit_file_op(
+                    &mut on_progress,
+                    op_id,
+                    "copy",
+                    "已取消复制",
+                    &name,
+                    completed_items,
+                    total_items_disp,
+                    completed_bytes,
+                    total_bytes,
+                    false,
+                    started,
+                    true,
+                    true,
+                );
+                return Ok(top_count);
+            }
+            return Err(e);
+        }
+        top_count += 1;
+    }
+
+    emit_file_op(
+        &mut on_progress,
+        op_id,
+        "copy",
+        "复制完成",
+        "",
+        completed_items,
+        total_items_disp,
+        completed_bytes,
+        total_bytes,
+        false,
+        started,
+        false,
+        true,
+    );
+    Ok(top_count)
 }
 
-pub fn move_entries(sources: Vec<String>, dest_dir: String) -> Result<usize, String> {
+#[allow(dead_code)]
+pub fn copy_entries(sources: Vec<String>, dest_dir: String) -> Result<usize, String> {
+    copy_entries_with_progress(
+        sources,
+        dest_dir,
+        0,
+        &AtomicBool::new(false),
+        None::<fn(FileOpProgress)>,
+    )
+}
+
+pub fn move_entries_with_progress<F: FnMut(FileOpProgress)>(
+    sources: Vec<String>,
+    dest_dir: String,
+    op_id: u64,
+    cancel: &AtomicBool,
+    mut on_progress: Option<F>,
+) -> Result<usize, String> {
+    let started = Instant::now();
+    let mut last_emit = Instant::now();
     let norm_dest = normalize_path(&dest_dir);
     let dest = Path::new(&norm_dest);
     if !dest.is_dir() {
         return Err(format!("目标目录不存在: {norm_dest}"));
     }
+
+    let total_top = sources.len();
+    emit_file_op(
+        &mut on_progress,
+        op_id,
+        "move",
+        "正在移动文件",
+        sources
+            .first()
+            .map(|s| entry_display_name(Path::new(&normalize_path(s))))
+            .unwrap_or_default()
+            .as_str(),
+        0,
+        total_top,
+        0,
+        0,
+        total_top == 1,
+        started,
+        false,
+        false,
+    );
+
     let mut count = 0usize;
     for raw_src in sources {
+        if cancel.load(Ordering::Relaxed) {
+            emit_file_op(
+                &mut on_progress,
+                op_id,
+                "move",
+                "已取消移动",
+                "",
+                count,
+                total_top,
+                0,
+                0,
+                false,
+                started,
+                true,
+                true,
+            );
+            return Ok(count);
+        }
         let norm_src = normalize_path(&raw_src);
         let src = Path::new(&norm_src);
         if !src.exists() {
@@ -629,27 +980,563 @@ pub fn move_entries(sources: Vec<String>, dest_dir: String) -> Result<usize, Str
             .to_string();
         let target = unique_dest_path(dest, &name, src.is_dir());
 
+        emit_file_op(
+            &mut on_progress,
+            op_id,
+            "move",
+            "正在移动文件",
+            &name,
+            count,
+            total_top,
+            0,
+            0,
+            total_top == 1,
+            started,
+            false,
+            false,
+        );
+
         if fs::rename(src, &target).is_err() {
+            let mut sub_items = 0usize;
+            let mut sub_bytes = 0u64;
+            collect_copy_stats(src, &mut sub_items, &mut sub_bytes);
+            let mut done_sub_items = 0usize;
+            let mut done_sub_bytes = 0u64;
+            let copy_res = if src.is_dir() {
+                copy_dir_recursive_with_progress(
+                    src,
+                    &target,
+                    op_id,
+                    "move",
+                    "跨盘移动中",
+                    &mut done_sub_items,
+                    sub_items.max(1),
+                    &mut done_sub_bytes,
+                    sub_bytes,
+                    started,
+                    &mut last_emit,
+                    cancel,
+                    &mut on_progress,
+                )
+            } else {
+                copy_file_chunked(
+                    src,
+                    &target,
+                    op_id,
+                    "move",
+                    "跨盘移动中",
+                    &name,
+                    0,
+                    1,
+                    &mut done_sub_bytes,
+                    sub_bytes,
+                    started,
+                    &mut last_emit,
+                    cancel,
+                    &mut on_progress,
+                )
+            };
+            if let Err(e) = copy_res {
+                if e == "__CANCELLED__" {
+                    let _ = if target.is_dir() {
+                        fs::remove_dir_all(&target)
+                    } else {
+                        fs::remove_file(&target)
+                    };
+                    emit_file_op(
+                        &mut on_progress,
+                        op_id,
+                        "move",
+                        "已取消移动",
+                        &name,
+                        count,
+                        total_top,
+                        0,
+                        0,
+                        false,
+                        started,
+                        true,
+                        true,
+                    );
+                    return Ok(count);
+                }
+                return Err(e);
+            }
             if src.is_dir() {
-                copy_dir_recursive(src, &target)?;
                 fs::remove_dir_all(src).map_err(|e| format!("移除源目录失败: {e}"))?;
             } else {
-                fs::copy(src, &target).map_err(|e| format!("跨盘移动复制失败: {e}"))?;
                 fs::remove_file(src).map_err(|e| format!("移除源文件失败: {e}"))?;
             }
         }
         count += 1;
     }
+
+    emit_file_op(
+        &mut on_progress,
+        op_id,
+        "move",
+        "移动完成",
+        "",
+        count,
+        total_top,
+        0,
+        0,
+        false,
+        started,
+        false,
+        true,
+    );
     Ok(count)
 }
 
-pub fn trash_entries(paths: Vec<String>) -> Result<usize, String> {
+#[allow(dead_code)]
+pub fn move_entries(sources: Vec<String>, dest_dir: String) -> Result<usize, String> {
+    move_entries_with_progress(
+        sources,
+        dest_dir,
+        0,
+        &AtomicBool::new(false),
+        None::<fn(FileOpProgress)>,
+    )
+}
+
+pub fn trash_entries_with_progress<F: FnMut(FileOpProgress)>(
+    paths: Vec<String>,
+    op_id: u64,
+    cancel: &AtomicBool,
+    mut on_progress: Option<F>,
+) -> Result<usize, String> {
     if paths.is_empty() {
         return Ok(0);
     }
+    let started = Instant::now();
     let norm_paths: Vec<String> = paths.iter().map(|p| normalize_path(p)).collect();
-    trash::delete_all(&norm_paths).map_err(|e| format!("移至回收站失败: {e}"))?;
-    Ok(norm_paths.len())
+    let total_items = norm_paths.len();
+    let mut item_sizes = Vec::with_capacity(total_items);
+    let mut total_bytes = 0u64;
+
+    for p in &norm_paths {
+        let sz = fs::symlink_metadata(p)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        total_bytes += sz;
+        item_sizes.push(sz);
+    }
+
+    let first_name = entry_display_name(Path::new(&norm_paths[0]));
+    let indeterminate = total_items == 1;
+
+    emit_file_op(
+        &mut on_progress,
+        op_id,
+        "trash",
+        "正在移至回收站",
+        &first_name,
+        0,
+        total_items,
+        0,
+        total_bytes,
+        indeterminate,
+        started,
+        false,
+        false,
+    );
+
+    let mut completed = 0usize;
+    let mut completed_bytes = 0u64;
+
+    for (idx, p) in norm_paths.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            emit_file_op(
+                &mut on_progress,
+                op_id,
+                "trash",
+                "已取消移至回收站",
+                &entry_display_name(Path::new(p)),
+                completed,
+                total_items,
+                completed_bytes,
+                total_bytes,
+                false,
+                started,
+                true,
+                true,
+            );
+            return Ok(completed);
+        }
+
+        let name = entry_display_name(Path::new(p));
+        emit_file_op(
+            &mut on_progress,
+            op_id,
+            "trash",
+            "正在移至回收站",
+            &name,
+            completed,
+            total_items,
+            completed_bytes,
+            total_bytes,
+            indeterminate,
+            started,
+            false,
+            false,
+        );
+
+        trash::delete(p).map_err(|e| format!("移至回收站失败 ({name}): {e}"))?;
+        completed += 1;
+        completed_bytes += item_sizes[idx];
+
+        emit_file_op(
+            &mut on_progress,
+            op_id,
+            "trash",
+            "正在移至回收站",
+            &name,
+            completed,
+            total_items,
+            completed_bytes,
+            total_bytes,
+            false,
+            started,
+            false,
+            false,
+        );
+    }
+
+    emit_file_op(
+        &mut on_progress,
+        op_id,
+        "trash",
+        "已移至回收站",
+        "",
+        completed,
+        total_items,
+        completed_bytes,
+        total_bytes,
+        false,
+        started,
+        false,
+        true,
+    );
+
+    Ok(completed)
+}
+
+#[allow(dead_code)]
+pub fn trash_entries(paths: Vec<String>) -> Result<usize, String> {
+    trash_entries_with_progress(
+        paths,
+        0,
+        &AtomicBool::new(false),
+        None::<fn(FileOpProgress)>,
+    )
+}
+
+fn clear_readonly_if_needed(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
+fn remove_file_force(path: &Path) -> Result<(), String> {
+    if let Err(err) = fs::remove_file(path) {
+        clear_readonly_if_needed(path);
+        fs::remove_file(path).map_err(|e2| {
+            format!("删除文件 {} 失败: {e2} (原错误: {err})", path.display())
+        })
+    } else {
+        Ok(())
+    }
+}
+
+fn remove_dir_force(path: &Path) -> Result<(), String> {
+    if let Err(err) = fs::remove_dir(path) {
+        clear_readonly_if_needed(path);
+        fs::remove_dir(path).map_err(|e2| {
+            format!("删除目录 {} 失败: {e2} (原错误: {err})", path.display())
+        })
+    } else {
+        Ok(())
+    }
+}
+
+fn collect_delete_targets_recursive<F: FnMut(FileOpProgress)>(
+    path: &Path,
+    files: &mut Vec<(PathBuf, u64)>,
+    dirs: &mut Vec<PathBuf>,
+    total_bytes: &mut u64,
+    op_id: u64,
+    started: Instant,
+    last_emit: &mut Instant,
+    cancel: &AtomicBool,
+    on_progress: &mut Option<F>,
+) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("__CANCELLED__".to_string());
+    }
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => return Ok(()),
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        // Never traverse symlink/junction targets during permanent deletion
+        if meta.is_dir() {
+            dirs.push(path.to_path_buf());
+        } else {
+            files.push((path.to_path_buf(), 0));
+        }
+        return Ok(());
+    }
+
+    if meta.is_dir() {
+        dirs.push(path.to_path_buf());
+        if let Ok(rd) = fs::read_dir(path) {
+            for entry in rd.flatten() {
+                collect_delete_targets_recursive(
+                    &entry.path(),
+                    files,
+                    dirs,
+                    total_bytes,
+                    op_id,
+                    started,
+                    last_emit,
+                    cancel,
+                    on_progress,
+                )?;
+            }
+        }
+    } else {
+        let len = meta.len();
+        *total_bytes += len;
+        files.push((path.to_path_buf(), len));
+    }
+
+    if last_emit.elapsed() >= Duration::from_millis(80) {
+        emit_file_op(
+            on_progress,
+            op_id,
+            "delete",
+            "正在统计待删除项...",
+            &entry_display_name(path),
+            0,
+            files.len() + dirs.len(),
+            0,
+            *total_bytes,
+            true,
+            started,
+            false,
+            false,
+        );
+        *last_emit = Instant::now();
+    }
+    Ok(())
+}
+
+pub fn delete_entries_permanently_with_progress<F: FnMut(FileOpProgress)>(
+    paths: Vec<String>,
+    op_id: u64,
+    cancel: &AtomicBool,
+    mut on_progress: Option<F>,
+) -> Result<usize, String> {
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    let started = Instant::now();
+    let mut last_emit = Instant::now();
+    let norm_paths: Vec<String> = paths.iter().map(|p| normalize_path(p)).collect();
+
+    emit_file_op(
+        &mut on_progress,
+        op_id,
+        "delete",
+        "正在统计待删除项...",
+        &entry_display_name(Path::new(&norm_paths[0])),
+        0,
+        norm_paths.len(),
+        0,
+        0,
+        true,
+        started,
+        false,
+        false,
+    );
+
+    let mut files: Vec<(PathBuf, u64)> = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut total_bytes = 0u64;
+
+    for raw in &norm_paths {
+        let p = PathBuf::from(raw);
+        if let Err(e) = collect_delete_targets_recursive(
+            &p,
+            &mut files,
+            &mut dirs,
+            &mut total_bytes,
+            op_id,
+            started,
+            &mut last_emit,
+            cancel,
+            &mut on_progress,
+        ) {
+            if e == "__CANCELLED__" {
+                emit_file_op(
+                    &mut on_progress,
+                    op_id,
+                    "delete",
+                    "已取消删除",
+                    "",
+                    0,
+                    files.len() + dirs.len(),
+                    0,
+                    total_bytes,
+                    false,
+                    started,
+                    true,
+                    true,
+                );
+                return Ok(0);
+            }
+            return Err(e);
+        }
+    }
+
+    let total_items = (files.len() + dirs.len()).max(1);
+    let mut completed_items = 0usize;
+    let mut completed_bytes = 0u64;
+
+    emit_file_op(
+        &mut on_progress,
+        op_id,
+        "delete",
+        "正在彻底删除",
+        files
+            .first()
+            .map(|(p, _)| entry_display_name(p))
+            .or_else(|| dirs.last().map(|d| entry_display_name(d)))
+            .unwrap_or_default()
+            .as_str(),
+        0,
+        total_items,
+        0,
+        total_bytes,
+        false,
+        started,
+        false,
+        false,
+    );
+    last_emit = Instant::now();
+
+    for (file_path, sz) in &files {
+        if cancel.load(Ordering::Relaxed) {
+            emit_file_op(
+                &mut on_progress,
+                op_id,
+                "delete",
+                "已取消删除",
+                &entry_display_name(file_path),
+                completed_items,
+                total_items,
+                completed_bytes,
+                total_bytes,
+                false,
+                started,
+                true,
+                true,
+            );
+            return Ok(completed_items);
+        }
+
+        remove_file_force(file_path)?;
+        completed_items += 1;
+        completed_bytes += *sz;
+
+        if last_emit.elapsed() >= Duration::from_millis(80) {
+            emit_file_op(
+                &mut on_progress,
+                op_id,
+                "delete",
+                "正在彻底删除",
+                &entry_display_name(file_path),
+                completed_items,
+                total_items,
+                completed_bytes,
+                total_bytes,
+                false,
+                started,
+                false,
+                false,
+            );
+            last_emit = Instant::now();
+        }
+    }
+
+    for dir_path in dirs.into_iter().rev() {
+        if cancel.load(Ordering::Relaxed) {
+            emit_file_op(
+                &mut on_progress,
+                op_id,
+                "delete",
+                "已取消删除",
+                &entry_display_name(&dir_path),
+                completed_items,
+                total_items,
+                completed_bytes,
+                total_bytes,
+                false,
+                started,
+                true,
+                true,
+            );
+            return Ok(completed_items);
+        }
+
+        remove_dir_force(&dir_path)?;
+        completed_items += 1;
+
+        if last_emit.elapsed() >= Duration::from_millis(80) {
+            emit_file_op(
+                &mut on_progress,
+                op_id,
+                "delete",
+                "正在彻底删除",
+                &entry_display_name(&dir_path),
+                completed_items,
+                total_items,
+                completed_bytes,
+                total_bytes,
+                false,
+                started,
+                false,
+                false,
+            );
+            last_emit = Instant::now();
+        }
+    }
+
+    emit_file_op(
+        &mut on_progress,
+        op_id,
+        "delete",
+        "彻底删除完成",
+        "",
+        completed_items,
+        total_items,
+        completed_bytes,
+        total_bytes,
+        false,
+        started,
+        false,
+        true,
+    );
+
+    Ok(completed_items)
 }
 
 pub fn open_with_default(path: String) -> Result<(), String> {
@@ -871,6 +1758,65 @@ mod tests {
         assert!(events.len() >= 2);
         assert_eq!(events.last().unwrap().done, true);
         assert_eq!(events.last().unwrap().search_id, 42);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_permanent_delete_with_progress() {
+        let root = make_temp_dir("perm_del");
+        let target_dir = root.join("big_dir");
+        let sub = target_dir.join("nested");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(target_dir.join("a.bin"), vec![42u8; 4096]).unwrap();
+        fs::write(sub.join("b.bin"), vec![99u8; 8192]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let count = delete_entries_permanently_with_progress(
+            vec![target_dir.to_string_lossy().to_string()],
+            7,
+            &cancel,
+            Some(|p: FileOpProgress| events.push(p)),
+        )
+        .unwrap();
+
+        assert_eq!(count, 4); // 2 files + 2 dirs
+        assert!(!target_dir.exists());
+        assert!(!events.is_empty());
+        let last = events.last().unwrap();
+        assert!(last.done);
+        assert_eq!(last.op_id, 7);
+        assert_eq!(last.completed_bytes, 4096 + 8192);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_copy_entries_with_progress() {
+        let root = make_temp_dir("copy_prog");
+        let src_file = root.join("payload.bin");
+        let dest_dir = root.join("dest");
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::write(&src_file, vec![7u8; 16384]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let count = copy_entries_with_progress(
+            vec![src_file.to_string_lossy().to_string()],
+            dest_dir.to_string_lossy().to_string(),
+            9,
+            &cancel,
+            Some(|p: FileOpProgress| events.push(p)),
+        )
+        .unwrap();
+
+        assert_eq!(count, 1);
+        assert_eq!(fs::read(dest_dir.join("payload.bin")).unwrap().len(), 16384);
+        assert!(events.len() >= 2);
+        let last = events.last().unwrap();
+        assert!(last.done);
+        assert_eq!(last.completed_bytes, 16384);
 
         let _ = fs::remove_dir_all(&root);
     }

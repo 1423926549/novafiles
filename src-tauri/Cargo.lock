@@ -2088,7 +2088,7 @@ dependencies = [
 
 [[package]]
 name = "novafiles"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "chrono",
  "flate2",

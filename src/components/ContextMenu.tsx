@@ -331,6 +331,14 @@ export function ContextMenu({
         label: "复制文件地址",
         icon: <Link className="w-4 h-4" />,
       },
+      { sep: true },
+      {
+        id: "delete-permanent",
+        label: "彻底删除",
+        kbd: "Shift+Del",
+        icon: <Trash2 className="w-4 h-4 text-red-500" />,
+        danger: true,
+      },
     ];
 
     return (

@@ -11,11 +11,49 @@ use models::{
     FileEntry, OpenWithApp, QuickFolder, SearchResult, SpaceAnalysis, SpaceChild, TextPreview,
 };
 use space_analyzer::SpaceState;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager, State};
 
 pub struct SearchState(pub Arc<AtomicU64>);
+
+pub struct FileOpState(pub Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>);
+
+impl FileOpState {
+    pub fn new() -> Self {
+        Self(Arc::new(Mutex::new(HashMap::new())))
+    }
+
+    fn register(&self, op_id: u64) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = self.0.lock() {
+            map.insert(op_id, Arc::clone(&flag));
+        }
+        flag
+    }
+
+    fn cancel(&self, op_id: u64) {
+        if let Ok(map) = self.0.lock() {
+            if let Some(flag) = map.get(&op_id) {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+struct FileOpGuard {
+    map: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+    op_id: u64,
+}
+
+impl Drop for FileOpGuard {
+    fn drop(&mut self) {
+        if let Ok(mut m) = self.map.lock() {
+            m.remove(&self.op_id);
+        }
+    }
+}
 
 #[tauri::command]
 async fn list_drives() -> Result<Vec<DriveInfo>, String> {
@@ -170,24 +208,112 @@ async fn batch_rename(pairs: Vec<BatchRenamePair>) -> Result<BatchRenameResult, 
 }
 
 #[tauri::command]
-async fn copy_entries(sources: Vec<String>, dest_dir: String) -> Result<usize, String> {
-    tauri::async_runtime::spawn_blocking(move || fs_ops::copy_entries(sources, dest_dir))
-        .await
-        .map_err(|e| format!("任务调度失败: {e}"))?
+async fn copy_entries(
+    sources: Vec<String>,
+    dest_dir: String,
+    op_id: Option<u64>,
+    app: tauri::AppHandle,
+    state: State<'_, FileOpState>,
+) -> Result<usize, String> {
+    let oid = op_id.unwrap_or(0);
+    let cancel = state.register(oid);
+    let map = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = FileOpGuard { map, op_id: oid };
+        fs_ops::copy_entries_with_progress(
+            sources,
+            dest_dir,
+            oid,
+            &cancel,
+            Some(move |progress| {
+                let _ = app.emit("file-op-progress", progress);
+            }),
+        )
+    })
+    .await
+    .map_err(|e| format!("任务调度失败: {e}"))?
 }
 
 #[tauri::command]
-async fn move_entries(sources: Vec<String>, dest_dir: String) -> Result<usize, String> {
-    tauri::async_runtime::spawn_blocking(move || fs_ops::move_entries(sources, dest_dir))
-        .await
-        .map_err(|e| format!("任务调度失败: {e}"))?
+async fn move_entries(
+    sources: Vec<String>,
+    dest_dir: String,
+    op_id: Option<u64>,
+    app: tauri::AppHandle,
+    state: State<'_, FileOpState>,
+) -> Result<usize, String> {
+    let oid = op_id.unwrap_or(0);
+    let cancel = state.register(oid);
+    let map = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = FileOpGuard { map, op_id: oid };
+        fs_ops::move_entries_with_progress(
+            sources,
+            dest_dir,
+            oid,
+            &cancel,
+            Some(move |progress| {
+                let _ = app.emit("file-op-progress", progress);
+            }),
+        )
+    })
+    .await
+    .map_err(|e| format!("任务调度失败: {e}"))?
 }
 
 #[tauri::command]
-async fn trash_entries(paths: Vec<String>) -> Result<usize, String> {
-    tauri::async_runtime::spawn_blocking(move || fs_ops::trash_entries(paths))
-        .await
-        .map_err(|e| format!("任务调度失败: {e}"))?
+async fn trash_entries(
+    paths: Vec<String>,
+    op_id: Option<u64>,
+    app: tauri::AppHandle,
+    state: State<'_, FileOpState>,
+) -> Result<usize, String> {
+    let oid = op_id.unwrap_or(0);
+    let cancel = state.register(oid);
+    let map = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = FileOpGuard { map, op_id: oid };
+        fs_ops::trash_entries_with_progress(
+            paths,
+            oid,
+            &cancel,
+            Some(move |progress| {
+                let _ = app.emit("file-op-progress", progress);
+            }),
+        )
+    })
+    .await
+    .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+async fn delete_entries_permanently(
+    paths: Vec<String>,
+    op_id: Option<u64>,
+    app: tauri::AppHandle,
+    state: State<'_, FileOpState>,
+) -> Result<usize, String> {
+    let oid = op_id.unwrap_or(0);
+    let cancel = state.register(oid);
+    let map = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = FileOpGuard { map, op_id: oid };
+        fs_ops::delete_entries_permanently_with_progress(
+            paths,
+            oid,
+            &cancel,
+            Some(move |progress| {
+                let _ = app.emit("file-op-progress", progress);
+            }),
+        )
+    })
+    .await
+    .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+fn cancel_file_op(op_id: u64, state: State<'_, FileOpState>) {
+    state.cancel(op_id);
 }
 
 #[tauri::command]
@@ -314,6 +440,7 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .manage(SearchState(Arc::new(AtomicU64::new(0))))
         .manage(SpaceState::new())
+        .manage(FileOpState::new())
         .invoke_handler(tauri::generate_handler![
             list_drives,
             list_quick_folders,
@@ -333,6 +460,8 @@ pub fn run() {
             copy_entries,
             move_entries,
             trash_entries,
+            delete_entries_permanently,
+            cancel_file_op,
             open_with_default,
             list_open_with_apps,
             open_with_app,

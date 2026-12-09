@@ -186,3 +186,20 @@ pub struct ArchiveOpResult {
     pub total_bytes: u64,
     pub elapsed_ms: f64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileOpProgress {
+    pub op_id: u64,
+    pub kind: String,
+    pub phase: String,
+    pub current_name: String,
+    pub completed_items: usize,
+    pub total_items: usize,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+    pub indeterminate: bool,
+    pub elapsed_ms: f64,
+    pub cancelled: bool,
+    pub done: bool,
+}

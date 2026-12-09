@@ -13,8 +13,10 @@ import {
 } from "./components/CommandPalette";
 import { CommonFoldersModal } from "./components/CommonFoldersModal";
 import { CompressModal } from "./components/CompressModal";
+import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ContextMenu, type ContextMenuState } from "./components/ContextMenu";
 import { DisplaySettingsPopover } from "./components/DisplaySettingsPopover";
+import { FileOpProgressCard } from "./components/FileOpProgressCard";
 import { FilePane } from "./components/FilePane";
 import { InputDialog } from "./components/InputDialog";
 import { PreviewPanel } from "./components/PreviewPanel";
@@ -46,6 +48,7 @@ import type {
   DriveInfo,
   FavoriteItem,
   FileEntry,
+  FileOpProgress,
   FilterKind,
   PaneState,
   QuickFolder,
@@ -199,6 +202,18 @@ export function App() {
     onConfirm: (val: string) => Promise<void> | void;
   } | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [activeFileOp, setActiveFileOp] = useState<FileOpProgress | null>(null);
+  const [fileOpStartedAt, setFileOpStartedAt] = useState<number | null>(null);
+  const nextFileOpIdRef = useRef(1);
+  const activeFileOpIdRef = useRef<number | null>(null);
+  const fileOpCancelledRef = useRef(false);
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    danger?: boolean;
+    onConfirm: () => void;
+  } | null>(null);
   const [displaySettings, setDisplaySettings] = useState<DisplaySettings>(() => {
     try {
       const raw = localStorage.getItem(DISPLAY_SETTINGS_KEY);
@@ -595,6 +610,28 @@ export function App() {
     };
   }, []);
 
+  // Subscribe to live Rust file operation (delete / trash / copy / move) progress
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let mounted = true;
+
+    listen<FileOpProgress>("file-op-progress", (event) => {
+      if (!mounted) return;
+      const p = event.payload;
+      if (p.opId !== activeFileOpIdRef.current) return;
+      if (p.cancelled) fileOpCancelledRef.current = true;
+      setActiveFileOp(p);
+    }).then((fn) => {
+      if (mounted) unlisten = fn;
+      else fn();
+    });
+
+    return () => {
+      mounted = false;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
   // Debounced Rust concurrent search when recursive is enabled
   useEffect(() => {
     const q = searchQuery.trim();
@@ -909,56 +946,188 @@ export function App() {
     ]
   );
 
+  const beginTrackedFileOp = useCallback(
+    (
+      kind: FileOpProgress["kind"],
+      phase: string,
+      paths: string[]
+    ): number => {
+      const opId = nextFileOpIdRef.current++;
+      activeFileOpIdRef.current = opId;
+      fileOpCancelledRef.current = false;
+      const firstPath = paths[0] || "";
+      const firstName =
+        firstPath.replace(/\\+$/, "").split("\\").pop() || firstPath;
+      setFileOpStartedAt(Date.now());
+      setActiveFileOp({
+        opId,
+        kind,
+        phase,
+        currentName: firstName,
+        completedItems: 0,
+        totalItems: paths.length,
+        completedBytes: 0,
+        totalBytes: 0,
+        indeterminate: true,
+        elapsedMs: 0,
+        cancelled: false,
+        done: false,
+      });
+      return opId;
+    },
+    []
+  );
+
+  const finishTrackedFileOp = useCallback((opId: number, immediate = false) => {
+    if (immediate) {
+      if (activeFileOpIdRef.current === opId) {
+        activeFileOpIdRef.current = null;
+        setActiveFileOp(null);
+      }
+      return;
+    }
+    window.setTimeout(() => {
+      if (activeFileOpIdRef.current === opId) {
+        activeFileOpIdRef.current = null;
+        setActiveFileOp(null);
+      }
+    }, 350);
+  }, []);
+
   const handleTrashPaths = useCallback(
     async (paths: string[]) => {
       if (paths.length === 0) return;
+      const opId = beginTrackedFileOp("trash", "正在移至回收站", paths);
       try {
-        const count = await api.trashEntries(paths);
-        pushToast(`已将 ${count} 项移至系统回收站`, "success");
+        const count = await api.trashEntries(paths, opId);
+        if (fileOpCancelledRef.current) {
+          pushToast(`已取消，部分处理完成 (${count} 项)`);
+        } else {
+          pushToast(`已将 ${count} 项移至系统回收站`, "success");
+        }
+        finishTrackedFileOp(opId);
         refreshBothPanesIfNeeded();
       } catch (err) {
+        finishTrackedFileOp(opId, true);
         pushToast(String(err), "error");
       }
     },
-    [pushToast, refreshBothPanesIfNeeded]
+    [beginTrackedFileOp, finishTrackedFileOp, pushToast, refreshBothPanesIfNeeded]
+  );
+
+  const handlePermanentDeletePaths = useCallback(
+    async (paths: string[]) => {
+      if (paths.length === 0) return;
+      const opId = beginTrackedFileOp("delete", "正在统计待删除项...", paths);
+      try {
+        const count = await api.deleteEntriesPermanently(paths, opId);
+        if (fileOpCancelledRef.current) {
+          pushToast(`已取消彻底删除（已删除 ${count} 项）`);
+        } else {
+          pushToast(`已彻底删除 ${count} 项`, "success");
+        }
+        finishTrackedFileOp(opId);
+        refreshBothPanesIfNeeded();
+      } catch (err) {
+        finishTrackedFileOp(opId, true);
+        pushToast(String(err), "error");
+      }
+    },
+    [beginTrackedFileOp, finishTrackedFileOp, pushToast, refreshBothPanesIfNeeded]
+  );
+
+  const requestPermanentDelete = useCallback(
+    (paths: string[]) => {
+      if (paths.length === 0) return;
+      const firstName =
+        paths[0].replace(/\\+$/, "").split("\\").pop() || paths[0];
+      const summary =
+        paths.length === 1
+          ? `确定要彻底删除「${firstName}」吗？`
+          : `确定要彻底删除选中的 ${paths.length} 个项目吗？`;
+      setConfirmDialog({
+        title: "彻底删除（不经过回收站）",
+        description: `${summary}\n此操作会直接从磁盘移除文件且无法恢复，删除过程将显示实时进度。`,
+        confirmLabel: "彻底删除",
+        danger: true,
+        onConfirm: () => {
+          setConfirmDialog(null);
+          handlePermanentDeletePaths(paths);
+        },
+      });
+    },
+    [handlePermanentDeletePaths]
   );
 
   const handlePaste = useCallback(
     async (destDir: string) => {
       if (!clipboard || destDir === THIS_PC) return;
+      const isCopy = clipboard.mode === "copy";
+      const opId = beginTrackedFileOp(
+        isCopy ? "copy" : "move",
+        isCopy ? "正在复制文件" : "正在移动文件",
+        clipboard.paths
+      );
       try {
-        if (clipboard.mode === "copy") {
-          const count = await api.copyEntries(clipboard.paths, destDir);
-          pushToast(`已复制 ${count} 项到当前目录`, "success");
+        if (isCopy) {
+          const count = await api.copyEntries(clipboard.paths, destDir, opId);
+          pushToast(
+            fileOpCancelledRef.current
+              ? `已取消复制（已完成 ${count} 项）`
+              : `已复制 ${count} 项到当前目录`,
+            fileOpCancelledRef.current ? "info" : "success"
+          );
         } else {
-          const count = await api.moveEntries(clipboard.paths, destDir);
+          const count = await api.moveEntries(clipboard.paths, destDir, opId);
           setClipboard(null);
-          pushToast(`已移动 ${count} 项到当前目录`, "success");
+          pushToast(
+            fileOpCancelledRef.current
+              ? `已取消移动（已完成 ${count} 项）`
+              : `已移动 ${count} 项到当前目录`,
+            fileOpCancelledRef.current ? "info" : "success"
+          );
         }
+        finishTrackedFileOp(opId);
         refreshBothPanesIfNeeded();
       } catch (err) {
+        finishTrackedFileOp(opId, true);
         pushToast(String(err), "error");
       }
     },
-    [clipboard, pushToast, refreshBothPanesIfNeeded]
+    [
+      beginTrackedFileOp,
+      clipboard,
+      finishTrackedFileOp,
+      pushToast,
+      refreshBothPanesIfNeeded,
+    ]
   );
 
   const handleDropEntries = useCallback(
     async (sourcePaths: string[], destDir: string, isMove: boolean) => {
+      const opId = beginTrackedFileOp(
+        isMove ? "move" : "copy",
+        isMove ? "正在移动文件" : "正在复制文件",
+        sourcePaths
+      );
       try {
         const count = isMove
-          ? await api.moveEntries(sourcePaths, destDir)
-          : await api.copyEntries(sourcePaths, destDir);
+          ? await api.moveEntries(sourcePaths, destDir, opId)
+          : await api.copyEntries(sourcePaths, destDir, opId);
         pushToast(
-          `${isMove ? "已移动" : "已复制"} ${count} 项`,
-          "success"
+          fileOpCancelledRef.current
+            ? `已取消操作（已完成 ${count} 项）`
+            : `${isMove ? "已移动" : "已复制"} ${count} 项`,
+          fileOpCancelledRef.current ? "info" : "success"
         );
+        finishTrackedFileOp(opId);
         refreshBothPanesIfNeeded();
       } catch (err) {
+        finishTrackedFileOp(opId, true);
         pushToast(String(err), "error");
       }
     },
-    [pushToast, refreshBothPanesIfNeeded]
+    [beginTrackedFileOp, finishTrackedFileOp, pushToast, refreshBothPanesIfNeeded]
   );
 
   const handleTransferToOtherPane = useCallback(
@@ -1245,6 +1414,9 @@ export function App() {
           case "trash":
             await handleTrashPaths(targetPaths);
             break;
+          case "delete-permanent":
+            requestPermanentDelete(targetPaths);
+            break;
         }
         return;
       }
@@ -1378,6 +1550,7 @@ export function App() {
       pushToast,
       refreshActivePane,
       refreshSystemRoots,
+      requestPermanentDelete,
       toggleCommonFolder,
       toggleFavorite,
       updatePane,
@@ -1514,7 +1687,11 @@ export function App() {
         handleRenameEntry(primarySelected);
       } else if (e.key === "Delete" && activePane.selectedPaths.length > 0) {
         e.preventDefault();
-        handleTrashPaths(activePane.selectedPaths);
+        if (e.shiftKey) {
+          requestPermanentDelete(activePane.selectedPaths);
+        } else {
+          handleTrashPaths(activePane.selectedPaths);
+        }
       } else if (e.key === "Backspace" && activePane.path !== THIS_PC) {
         e.preventDefault();
         navigateActivePane(getParentPath(activePane.path));
@@ -2127,7 +2304,26 @@ export function App() {
         onClose={() => setDisplaySettingsOpen(false)}
       />
 
-      <ToastList toasts={toasts} />
+      <ConfirmDialog
+        open={Boolean(confirmDialog)}
+        title={confirmDialog?.title || ""}
+        description={confirmDialog?.description || ""}
+        confirmLabel={confirmDialog?.confirmLabel}
+        danger={confirmDialog?.danger}
+        onConfirm={() => confirmDialog?.onConfirm()}
+        onCancel={() => setConfirmDialog(null)}
+      />
+
+      <div className="fixed bottom-11 right-4 z-50 flex flex-col items-end gap-2 pointer-events-none">
+        <FileOpProgressCard
+          progress={activeFileOp}
+          startedAt={fileOpStartedAt}
+          onCancel={(opId) => {
+            api.cancelFileOp(opId).catch(() => {});
+          }}
+        />
+        <ToastList toasts={toasts} inline />
+      </div>
     </div>
   );
 }

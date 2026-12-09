@@ -57,12 +57,16 @@ export const api = {
     invoke<FileEntry>("rename_entry", { oldPath, newName }),
   batchRename: (pairs: BatchRenamePair[]) =>
     invoke<BatchRenameResult>("batch_rename", { pairs }),
-  copyEntries: (sources: string[], destDir: string) =>
-    invoke<number>("copy_entries", { sources, destDir }),
-  moveEntries: (sources: string[], destDir: string) =>
-    invoke<number>("move_entries", { sources, destDir }),
-  trashEntries: (paths: string[]) =>
-    invoke<number>("trash_entries", { paths }),
+  copyEntries: (sources: string[], destDir: string, opId?: number) =>
+    invoke<number>("copy_entries", { sources, destDir, opId }),
+  moveEntries: (sources: string[], destDir: string, opId?: number) =>
+    invoke<number>("move_entries", { sources, destDir, opId }),
+  trashEntries: (paths: string[], opId?: number) =>
+    invoke<number>("trash_entries", { paths, opId }),
+  deleteEntriesPermanently: (paths: string[], opId?: number) =>
+    invoke<number>("delete_entries_permanently", { paths, opId }),
+  cancelFileOp: (opId: number) =>
+    invoke<void>("cancel_file_op", { opId }),
   openWithDefault: (path: string) =>
     invoke<void>("open_with_default", { path }),
   listOpenWithApps: (path: string) =>

@@ -236,3 +236,20 @@ export interface ArchiveOpResult {
   totalBytes: number;
   elapsedMs: number;
 }
+
+export type FileOpKind = "trash" | "delete" | "copy" | "move";
+
+export interface FileOpProgress {
+  opId: number;
+  kind: FileOpKind;
+  phase: string;
+  currentName: string;
+  completedItems: number;
+  totalItems: number;
+  completedBytes: number;
+  totalBytes: number;
+  indeterminate: boolean;
+  elapsedMs: number;
+  cancelled: boolean;
+  done: boolean;
+}
