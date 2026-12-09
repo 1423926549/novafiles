@@ -7,6 +7,7 @@ interface ThisPcViewProps {
   drives: DriveInfo[];
   commonFolders: QuickFolder[];
   favorites: FavoriteItem[];
+  iconSize?: number;
   onOpenPath: (path: string) => void;
   onDriveContextMenu: (e: React.MouseEvent, drive: DriveInfo) => void;
   onFolderContextMenu: (
@@ -21,12 +22,16 @@ export function ThisPcView({
   drives,
   commonFolders,
   favorites,
+  iconSize = 16,
   onOpenPath,
   onDriveContextMenu,
   onFolderContextMenu,
   onOpenCommonFoldersSettings,
 }: ThisPcViewProps) {
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const driveIconSize = Math.round(iconSize * 1.4);
+  const driveBoxSize = Math.max(36, Math.round(iconSize * 2.35));
+  const folderIconSize = Math.round(iconSize * 1.35);
 
   return (
     <div
@@ -83,13 +88,15 @@ export function ThisPcView({
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-2.5 min-w-0">
                     <div
-                      className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
+                      className="rounded-xl flex items-center justify-center shrink-0"
                       style={{
+                        width: `${driveBoxSize}px`,
+                        height: `${driveBoxSize}px`,
                         background: "var(--fm-accent-soft)",
                         color: "var(--fm-accent)",
                       }}
                     >
-                      <HardDrive className="w-5 h-5" />
+                      <HardDrive size={driveIconSize} />
                     </div>
                     <div className="min-w-0">
                       <div className="font-semibold text-xs truncate">
@@ -209,7 +216,10 @@ export function ThisPcView({
                     isSelected ? "fm-active fm-pane-ring" : "fm-hover"
                   }`}
                 >
-                  <Folder className="w-6 h-6 shrink-0 text-amber-500 fill-amber-400/25" />
+                  <Folder
+                    size={folderIconSize}
+                    className="shrink-0 text-amber-500 fill-amber-400/25"
+                  />
                   <div className="min-w-0">
                     <div className="font-medium text-xs truncate">
                       {qf.label}
@@ -260,7 +270,10 @@ export function ThisPcView({
                     isSelected ? "fm-active fm-pane-ring" : "fm-hover"
                   }`}
                 >
-                  <Folder className="w-6 h-6 shrink-0 text-amber-500 fill-amber-400/25" />
+                  <Folder
+                    size={folderIconSize}
+                    className="shrink-0 text-amber-500 fill-amber-400/25"
+                  />
                   <div className="min-w-0">
                     <div className="font-medium text-xs truncate">
                       {fav.label}

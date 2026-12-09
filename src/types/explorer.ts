@@ -199,3 +199,8 @@ export interface SearchStatus {
   elapsedMs: number | null;
   truncated: boolean;
 }
+
+export interface DisplaySettings {
+  fontSize: number;
+  iconSize: number;
+}

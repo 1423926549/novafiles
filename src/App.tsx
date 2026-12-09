@@ -12,6 +12,7 @@ import {
 } from "./components/CommandPalette";
 import { CommonFoldersModal } from "./components/CommonFoldersModal";
 import { ContextMenu, type ContextMenuState } from "./components/ContextMenu";
+import { DisplaySettingsPopover } from "./components/DisplaySettingsPopover";
 import { FilePane } from "./components/FilePane";
 import { InputDialog } from "./components/InputDialog";
 import { PreviewPanel } from "./components/PreviewPanel";
@@ -36,6 +37,7 @@ import {
 import type {
   ClipboardState,
   ColumnWidths,
+  DisplaySettings,
   DriveInfo,
   FavoriteItem,
   FileEntry,
@@ -56,6 +58,12 @@ const THEME_KEY = "novafiles.theme.v1";
 const COL_WIDTHS_KEY = "novafiles.colWidths.v1";
 const PREVIEW_OPEN_KEY = "novafiles.previewOpen.v1";
 const SHOW_HIDDEN_KEY = "novafiles.showHidden.v1";
+const DISPLAY_SETTINGS_KEY = "novafiles.displaySettings.v1";
+
+const DEFAULT_DISPLAY_SETTINGS: DisplaySettings = {
+  fontSize: 13,
+  iconSize: 16,
+};
 
 const DEFAULT_COL_WIDTHS: ColumnWidths = {
   name: 360,
@@ -184,6 +192,28 @@ export function App() {
     onConfirm: (val: string) => Promise<void> | void;
   } | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [displaySettings, setDisplaySettings] = useState<DisplaySettings>(() => {
+    try {
+      const raw = localStorage.getItem(DISPLAY_SETTINGS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<DisplaySettings>;
+        const fontSize =
+          typeof parsed.fontSize === "number"
+            ? Math.max(11, Math.min(18, Math.round(parsed.fontSize)))
+            : DEFAULT_DISPLAY_SETTINGS.fontSize;
+        const iconSize =
+          typeof parsed.iconSize === "number"
+            ? Math.max(14, Math.min(28, Math.round(parsed.iconSize)))
+            : DEFAULT_DISPLAY_SETTINGS.iconSize;
+        return { fontSize, iconSize };
+      }
+    } catch {
+      // ignore invalid storage
+    }
+    return DEFAULT_DISPLAY_SETTINGS;
+  });
+  const [displaySettingsOpen, setDisplaySettingsOpen] = useState(false);
+  const displayTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const [appVersion, setAppVersion] = useState("0.1.0");
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
@@ -238,6 +268,15 @@ export function App() {
       // ignore storage errors
     }
   }, [showHidden]);
+
+  useEffect(() => {
+    document.documentElement.style.fontSize = `${displaySettings.fontSize}px`;
+    try {
+      localStorage.setItem(DISPLAY_SETTINGS_KEY, JSON.stringify(displaySettings));
+    } catch {
+      // ignore storage errors
+    }
+  }, [displaySettings]);
 
   useEffect(() => {
     if (commonFolders === null) {
@@ -1285,6 +1324,29 @@ export function App() {
       }
       if (typing) return;
 
+      if ((e.ctrlKey || e.metaKey) && (e.key === "=" || e.key === "+")) {
+        e.preventDefault();
+        setDisplaySettings((prev) => ({
+          ...prev,
+          fontSize: Math.min(18, prev.fontSize + 1),
+        }));
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === "-") {
+        e.preventDefault();
+        setDisplaySettings((prev) => ({
+          ...prev,
+          fontSize: Math.max(11, prev.fontSize - 1),
+        }));
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === "0") {
+        e.preventDefault();
+        setDisplaySettings(DEFAULT_DISPLAY_SETTINGS);
+        pushToast("已恢复默认字体与图标大小");
+        return;
+      }
+
       if (e.code === "Space") {
         e.preventDefault();
         setPreviewOpen((v) => !v);
@@ -1435,6 +1497,12 @@ export function App() {
         hint: "Update",
         run: handleOpenUpdateModal,
       },
+      {
+        id: "display-settings",
+        label: "字体与图标大小设置",
+        hint: "Display",
+        run: () => setDisplaySettingsOpen(true),
+      },
     ],
     [
       activePane.path,
@@ -1466,11 +1534,14 @@ export function App() {
         theme={theme}
         updateStatus={updateStatus}
         availableVersion={updateInfo?.version ?? null}
+        displaySettingsOpen={displaySettingsOpen}
+        displayTriggerRef={displayTriggerRef}
         onSelectTab={setActiveTabId}
         onCloseTab={handleCloseTab}
         onNewTab={() => handleNewTab(THIS_PC)}
         onToggleTheme={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
         onOpenUpdate={handleOpenUpdateModal}
+        onToggleDisplaySettings={() => setDisplaySettingsOpen((v) => !v)}
       />
 
       <Toolbar
@@ -1566,6 +1637,7 @@ export function App() {
             drives={drives}
             commonFolders={effectiveCommonFolders}
             favorites={favorites}
+            displaySettings={displaySettings}
             colWidths={colWidths}
             onColWidthsChange={setColWidths}
             renamingPath={renamingPath}
@@ -1642,6 +1714,7 @@ export function App() {
               drives={drives}
               commonFolders={effectiveCommonFolders}
               favorites={favorites}
+              displaySettings={displaySettings}
               colWidths={colWidths}
               onColWidthsChange={setColWidths}
               renamingPath={renamingPath}
@@ -1848,6 +1921,18 @@ export function App() {
         onClose={() => setUpdateModalOpen(false)}
         onCheck={() => checkForUpdates()}
         onInstall={handleInstallUpdate}
+      />
+
+      <DisplaySettingsPopover
+        open={displaySettingsOpen}
+        settings={displaySettings}
+        triggerRef={displayTriggerRef}
+        onChange={setDisplaySettings}
+        onReset={() => {
+          setDisplaySettings(DEFAULT_DISPLAY_SETTINGS);
+          pushToast("已恢复默认字体与图标大小");
+        }}
+        onClose={() => setDisplaySettingsOpen(false)}
       />
 
       <ToastList toasts={toasts} />

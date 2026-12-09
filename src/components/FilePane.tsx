@@ -5,6 +5,7 @@ import { formatBytes, kindLabel, THIS_PC, toAssetUrl } from "../lib/api";
 import { EntryIcon } from "../lib/fileIcons";
 import type {
   ColumnWidths,
+  DisplaySettings,
   DriveInfo,
   FavoriteItem,
   FileEntry,
@@ -31,6 +32,7 @@ interface FilePaneProps {
   drives: DriveInfo[];
   commonFolders: QuickFolder[];
   favorites: FavoriteItem[];
+  displaySettings: DisplaySettings;
   colWidths: ColumnWidths;
   onColWidthsChange: (next: ColumnWidths) => void;
   renamingPath: string | null;
@@ -194,6 +196,7 @@ export function FilePane({
   drives,
   commonFolders,
   favorites,
+  displaySettings,
   colWidths,
   onColWidthsChange,
   renamingPath,
@@ -342,12 +345,33 @@ export function FilePane({
     [pane.selectedPaths]
   );
 
+  const showParentSub = Boolean(searchQuery.trim() && searchEntries && isActive);
+  const baseRowH = Math.max(
+    Math.round(displaySettings.fontSize * 2.55),
+    displaySettings.iconSize + 14
+  );
+  const rowInnerH = showParentSub
+    ? baseRowH + Math.round(displaySettings.fontSize * 1.05)
+    : baseRowH;
+  const rowSlotH = rowInnerH + 4;
+
+  const iconScale = displaySettings.iconSize / 16;
+  const gridCardMinW = Math.round(
+    156 * Math.max(0.88, Math.min(1.45, (iconScale + displaySettings.fontSize / 13) / 2))
+  );
+  const gridThumbH = Math.round(96 * Math.max(0.82, Math.min(1.55, iconScale)));
+  const gridIconPx = Math.round(40 * iconScale);
+
   const virtualizer = useVirtualizer({
     count: pane.viewMode === "list" ? visibleEntries.length : 0,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => 38,
+    estimateSize: () => rowSlotH,
     overscan: 16,
   });
+
+  useEffect(() => {
+    virtualizer.measure();
+  }, [virtualizer, rowSlotH]);
 
   const handleRowClick = (e: React.MouseEvent, entry: FileEntry) => {
     e.stopPropagation();
@@ -642,6 +666,7 @@ export function FilePane({
             drives={drives}
             commonFolders={commonFolders}
             favorites={favorites}
+            iconSize={displaySettings.iconSize}
             onOpenPath={onNavigate}
             onDriveContextMenu={onDriveContextMenu}
             onFolderContextMenu={onFolderContextMenu}
@@ -834,8 +859,9 @@ export function FilePane({
                         display: "grid",
                         gridTemplateColumns: gridTemplate,
                         width: `${rowContentWidth}px`,
+                        height: `${rowInnerH}px`,
                       }}
-                      className={`ml-2 px-3 h-[34px] rounded-lg shrink-0 items-center text-xs cursor-pointer select-none transition-colors ${
+                      className={`ml-2 px-3 rounded-lg shrink-0 items-center text-xs cursor-pointer select-none transition-colors ${
                         isDropFolder
                           ? "fm-drag-over"
                           : selected
@@ -844,7 +870,10 @@ export function FilePane({
                       } ${entry.isHidden ? "opacity-65" : ""}`}
                     >
                       <div className="flex items-center gap-2.5 min-w-0 pr-2">
-                        <EntryIcon kind={entry.kind} className="w-4 h-4" />
+                        <EntryIcon
+                          kind={entry.kind}
+                          size={displaySettings.iconSize}
+                        />
                         <div className="min-w-0 flex-1">
                           {isRenaming ? (
                             <InlineRenameInput
@@ -910,7 +939,12 @@ export function FilePane({
             </div>
           </div>
         ) : pane.viewMode === "grid" ? (
-          <div className="p-3 pb-24 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3">
+          <div
+            style={{
+              gridTemplateColumns: `repeat(auto-fill, minmax(${gridCardMinW}px, 1fr))`,
+            }}
+            className="p-3 pb-24 grid gap-3"
+          >
             {visibleEntries.slice(0, 400).map((entry) => {
               const selected = selectedSet.has(entry.path);
               const isRenaming = isActive && renamingPath === entry.path;
@@ -940,8 +974,11 @@ export function FilePane({
                 >
                   {entry.kind === "image" ? (
                     <div
-                      className="h-24 w-full overflow-hidden rounded-lg flex items-center justify-center"
-                      style={{ background: "var(--fm-bar-track)" }}
+                      className="w-full overflow-hidden rounded-lg flex items-center justify-center"
+                      style={{
+                        height: `${gridThumbH}px`,
+                        background: "var(--fm-bar-track)",
+                      }}
                     >
                       <img
                         src={toAssetUrl(entry.path)}
@@ -952,10 +989,13 @@ export function FilePane({
                     </div>
                   ) : (
                     <div
-                      className="h-24 w-full rounded-lg flex items-center justify-center"
-                      style={{ background: "var(--fm-bar-track)" }}
+                      className="w-full rounded-lg flex items-center justify-center"
+                      style={{
+                        height: `${gridThumbH}px`,
+                        background: "var(--fm-bar-track)",
+                      }}
                     >
-                      <EntryIcon kind={entry.kind} className="w-10 h-10" />
+                      <EntryIcon kind={entry.kind} size={gridIconPx} />
                     </div>
                   )}
                   <div className="min-w-0">
@@ -1016,7 +1056,10 @@ export function FilePane({
                   }`}
                 >
                   <span className="flex items-center gap-2 min-w-0 flex-1">
-                    <EntryIcon kind={entry.kind} className="w-4 h-4" />
+                    <EntryIcon
+                      kind={entry.kind}
+                      size={displaySettings.iconSize}
+                    />
                     {isRenaming ? (
                       <InlineRenameInput
                         entry={entry}

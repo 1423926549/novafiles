@@ -125,7 +125,7 @@ body,
   color: var(--fm-text-muted);
   border-radius: 5px;
   padding: 1px 6px;
-  font-size: 11px;
+  font-size: 0.85rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 

@@ -8,6 +8,7 @@ import {
   RefreshCw,
   Square,
   Sun,
+  Type,
   X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -21,11 +22,14 @@ interface TitleBarProps {
   theme: "light" | "dark";
   updateStatus: UpdateStatus;
   availableVersion: string | null;
+  displaySettingsOpen: boolean;
+  displayTriggerRef: React.RefObject<HTMLButtonElement | null>;
   onSelectTab: (id: string) => void;
   onCloseTab: (id: string) => void;
   onNewTab: () => void;
   onToggleTheme: () => void;
   onOpenUpdate: () => void;
+  onToggleDisplaySettings: () => void;
 }
 
 export function TitleBar({
@@ -34,11 +38,14 @@ export function TitleBar({
   theme,
   updateStatus,
   availableVersion,
+  displaySettingsOpen,
+  displayTriggerRef,
   onSelectTab,
   onCloseTab,
   onNewTab,
   onToggleTheme,
   onOpenUpdate,
+  onToggleDisplaySettings,
 }: TitleBarProps) {
   const [maximized, setMaximized] = useState(false);
 
@@ -175,6 +182,23 @@ export function TitleBar({
         className="flex items-center gap-1 pb-1.5 shrink-0"
         style={{ color: "var(--fm-text-muted)" }}
       >
+        <button
+          ref={displayTriggerRef}
+          type="button"
+          onClick={onToggleDisplaySettings}
+          title="字体与图标大小设置"
+          className="w-8 h-7 rounded-md fm-hover flex items-center justify-center transition"
+          style={
+            displaySettingsOpen
+              ? {
+                  background: "var(--fm-accent-soft)",
+                  color: "var(--fm-accent)",
+                }
+              : undefined
+          }
+        >
+          <Type className="w-3.5 h-3.5" />
+        </button>
         {updateStatus === "available" && availableVersion ? (
           <button
             type="button"
