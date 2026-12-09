@@ -1,0 +1,33 @@
+[package]
+name = "novafiles"
+version = "0.1.0"
+description = "NovaFiles - Fast Fluent Windows File Manager"
+authors = ["NovaFiles"]
+edition = "2021"
+
+[lib]
+name = "novafiles_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+rayon = "1.10"
+jwalk = "0.8"
+trash = "5"
+chrono = { version = "0.4", features = ["serde"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+strip = true
+opt-level = 3

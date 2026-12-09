@@ -1,0 +1,273 @@
+mod fs_ops;
+mod icon_extract;
+mod models;
+mod open_with;
+mod space_analyzer;
+mod win_drives;
+
+use models::{
+    BatchRenamePair, BatchRenameResult, DirSnapshot, DriveInfo, FileEntry, OpenWithApp,
+    QuickFolder, SearchResult, SpaceAnalysis, SpaceChild, TextPreview,
+};
+use space_analyzer::SpaceState;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use tauri::{Emitter, State};
+
+pub struct SearchState(pub Arc<AtomicU64>);
+
+#[tauri::command]
+async fn list_drives() -> Result<Vec<DriveInfo>, String> {
+    tauri::async_runtime::spawn_blocking(win_drives::list_drives)
+        .await
+        .map_err(|e| format!("任务调度失败: {e}"))
+}
+
+#[tauri::command]
+async fn list_quick_folders() -> Result<Vec<QuickFolder>, String> {
+    tauri::async_runtime::spawn_blocking(win_drives::list_quick_folders)
+        .await
+        .map_err(|e| format!("任务调度失败: {e}"))
+}
+
+#[tauri::command]
+async fn pick_folder(title: Option<String>) -> Result<Option<String>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(win_drives::pick_folder(title));
+    });
+    rx.await.map_err(|e| format!("文件夹选择线程通信失败: {e}"))?
+}
+
+#[tauri::command]
+async fn dir_exists(path: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || win_drives::dir_exists(&path))
+        .await
+        .map_err(|e| format!("任务调度失败: {e}"))
+}
+
+#[tauri::command]
+async fn read_dir_fast(path: String, show_hidden: bool) -> Result<DirSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || fs_ops::read_dir_fast(path, show_hidden))
+        .await
+        .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+async fn search_files(
+    root: String,
+    query: String,
+    recursive: bool,
+    show_hidden: bool,
+    max_results: Option<usize>,
+    search_id: Option<u64>,
+    app: tauri::AppHandle,
+    state: State<'_, SearchState>,
+) -> Result<SearchResult, String> {
+    let counter = Arc::clone(&state.0);
+    let generation = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    let max_res = max_results.unwrap_or(500).clamp(1, 2000);
+    let sid = search_id.unwrap_or(generation);
+    tauri::async_runtime::spawn_blocking(move || {
+        fs_ops::search_files(
+            root,
+            query,
+            recursive,
+            show_hidden,
+            max_res,
+            sid,
+            generation,
+            &counter,
+            Some(move |progress| {
+                let _ = app.emit("search-progress", progress);
+            }),
+        )
+    })
+    .await
+    .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+fn cancel_search(state: State<'_, SearchState>) {
+    state.0.fetch_add(1, Ordering::Relaxed);
+}
+
+#[tauri::command]
+async fn analyze_space(
+    path: String,
+    force_refresh: Option<bool>,
+    app: tauri::AppHandle,
+    state: State<'_, SpaceState>,
+) -> Result<SpaceAnalysis, String> {
+    let space_state = SpaceState {
+        generation: Arc::clone(&state.generation),
+        cache: Arc::clone(&state.cache),
+    };
+    let force = force_refresh.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        space_analyzer::analyze_space_sync(
+            path,
+            force,
+            &space_state,
+            Some(move |progress| {
+                let _ = app.emit("space-analysis-progress", progress);
+            }),
+        )
+    })
+    .await
+    .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+fn cancel_space_analysis(state: State<'_, SpaceState>) {
+    state.cancel();
+}
+
+#[tauri::command]
+fn get_space_children(path: String, state: State<'_, SpaceState>) -> Vec<SpaceChild> {
+    state.get_children(&path)
+}
+
+#[tauri::command]
+async fn read_text_preview(path: String, max_bytes: Option<usize>) -> Result<TextPreview, String> {
+    let limit = max_bytes.unwrap_or(96 * 1024);
+    tauri::async_runtime::spawn_blocking(move || fs_ops::read_text_preview(path, limit))
+        .await
+        .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+async fn create_folder(parent: String, name: String) -> Result<FileEntry, String> {
+    tauri::async_runtime::spawn_blocking(move || fs_ops::create_folder(parent, name))
+        .await
+        .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+async fn create_file(
+    parent: String,
+    name: String,
+    content: Option<String>,
+) -> Result<FileEntry, String> {
+    tauri::async_runtime::spawn_blocking(move || fs_ops::create_file(parent, name, content))
+        .await
+        .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+async fn rename_entry(old_path: String, new_name: String) -> Result<FileEntry, String> {
+    tauri::async_runtime::spawn_blocking(move || fs_ops::rename_entry(old_path, new_name))
+        .await
+        .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+async fn batch_rename(pairs: Vec<BatchRenamePair>) -> Result<BatchRenameResult, String> {
+    tauri::async_runtime::spawn_blocking(move || fs_ops::batch_rename(pairs))
+        .await
+        .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+async fn copy_entries(sources: Vec<String>, dest_dir: String) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || fs_ops::copy_entries(sources, dest_dir))
+        .await
+        .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+async fn move_entries(sources: Vec<String>, dest_dir: String) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || fs_ops::move_entries(sources, dest_dir))
+        .await
+        .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+async fn trash_entries(paths: Vec<String>) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || fs_ops::trash_entries(paths))
+        .await
+        .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+async fn open_with_default(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || fs_ops::open_with_default(path))
+        .await
+        .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+async fn list_open_with_apps(path: String) -> Result<Vec<OpenWithApp>, String> {
+    tauri::async_runtime::spawn_blocking(move || open_with::list_open_with_apps(path))
+        .await
+        .map_err(|e| format!("任务调度失败: {e}"))
+}
+
+#[tauri::command]
+async fn open_with_app(
+    path: String,
+    exe_path: String,
+    command: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || open_with::open_with_app(path, exe_path, command))
+        .await
+        .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+async fn open_with_dialog(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || open_with::open_with_dialog(path))
+        .await
+        .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+async fn open_in_terminal(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || fs_ops::open_in_terminal(path))
+        .await
+        .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+async fn reveal_in_explorer(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || fs_ops::reveal_in_explorer(path))
+        .await
+        .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .manage(SearchState(Arc::new(AtomicU64::new(0))))
+        .manage(SpaceState::new())
+        .invoke_handler(tauri::generate_handler![
+            list_drives,
+            list_quick_folders,
+            pick_folder,
+            dir_exists,
+            read_dir_fast,
+            search_files,
+            cancel_search,
+            analyze_space,
+            cancel_space_analysis,
+            get_space_children,
+            read_text_preview,
+            create_folder,
+            create_file,
+            rename_entry,
+            batch_rename,
+            copy_entries,
+            move_entries,
+            trash_entries,
+            open_with_default,
+            list_open_with_apps,
+            open_with_app,
+            open_with_dialog,
+            open_in_terminal,
+            reveal_in_explorer
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running NovaFiles");
+}
