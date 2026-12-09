@@ -130,6 +130,20 @@ pub struct TextPreview {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TextDocument {
+    pub path: String,
+    pub content: String,
+    pub encoding: String,
+    pub line_ending: String,
+    pub line_count: usize,
+    pub byte_size: u64,
+    pub truncated: bool,
+    pub is_binary: bool,
+    pub readonly: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BatchRenamePair {
     pub old_path: String,
     pub new_name: String,

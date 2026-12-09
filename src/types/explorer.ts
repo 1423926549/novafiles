@@ -102,6 +102,38 @@ export interface TextPreview {
   byteSize: number;
 }
 
+export interface TextDocument {
+  path: string;
+  content: string;
+  encoding: "UTF-8" | "UTF-8 BOM" | "GBK" | "UTF-16 LE" | "UTF-16 BE" | string;
+  lineEnding: "CRLF" | "LF";
+  lineCount: number;
+  byteSize: number;
+  truncated: boolean;
+  isBinary: boolean;
+  readonly: boolean;
+}
+
+export type BuiltinViewerCategory =
+  | "text"
+  | "markdown"
+  | "table"
+  | "image"
+  | "audio"
+  | "video"
+  | "pdf"
+  | "archive";
+
+export type OpenTarget =
+  | { mode: "builtin" }
+  | { mode: "system" }
+  | { mode: "app"; appName: string; exePath: string; command: string };
+
+export interface OpenWithPreferences {
+  extensions: Record<string, OpenTarget>;
+  categories: Partial<Record<BuiltinViewerCategory, "builtin" | "system">>;
+}
+
 export interface BatchRenamePair {
   oldPath: string;
   newName: string;

@@ -8,7 +8,8 @@ mod win_drives;
 
 use models::{
     ArchiveListing, ArchiveOpResult, BatchRenamePair, BatchRenameResult, DirSnapshot, DriveInfo,
-    FileEntry, OpenWithApp, QuickFolder, SearchResult, SpaceAnalysis, SpaceChild, TextPreview,
+    FileEntry, OpenWithApp, QuickFolder, SearchResult, SpaceAnalysis, SpaceChild, TextDocument,
+    TextPreview,
 };
 use space_analyzer::SpaceState;
 use std::collections::HashMap;
@@ -173,6 +174,28 @@ async fn read_text_preview(path: String, max_bytes: Option<usize>) -> Result<Tex
     tauri::async_runtime::spawn_blocking(move || fs_ops::read_text_preview(path, limit))
         .await
         .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+async fn read_text_file(path: String, max_bytes: Option<usize>) -> Result<TextDocument, String> {
+    let limit = max_bytes.unwrap_or(2 * 1024 * 1024);
+    tauri::async_runtime::spawn_blocking(move || fs_ops::read_text_file(path, limit))
+        .await
+        .map_err(|e| format!("任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+async fn write_text_file(
+    path: String,
+    content: String,
+    encoding: Option<String>,
+    line_ending: Option<String>,
+) -> Result<FileEntry, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        fs_ops::write_text_file(path, content, encoding, line_ending)
+    })
+    .await
+    .map_err(|e| format!("任务调度失败: {e}"))?
 }
 
 #[tauri::command]
@@ -453,6 +476,8 @@ pub fn run() {
             cancel_space_analysis,
             get_space_children,
             read_text_preview,
+            read_text_file,
+            write_text_file,
             create_folder,
             create_file,
             rename_entry,

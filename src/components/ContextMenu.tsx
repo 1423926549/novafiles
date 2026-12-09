@@ -25,6 +25,7 @@ import {
   RefreshCw,
   Rows3,
   Scissors,
+  SlidersHorizontal,
   Sparkles,
   Star,
   Terminal,
@@ -37,10 +38,18 @@ import {
   isArchiveFile,
   NEW_FILE_PRESETS,
 } from "../lib/api";
+import {
+  getBuiltinCategory,
+  getFileExtensionKey,
+  isSameOpenTarget,
+  resolveOpenTarget,
+} from "../lib/builtinFormats";
 import type {
   DriveInfo,
   FileEntry,
+  OpenTarget,
   OpenWithApp,
+  OpenWithPreferences,
   SortDir,
   SortField,
   ViewMode,
@@ -77,9 +86,13 @@ interface ContextMenuProps {
   showHidden: boolean;
   isFavorite: boolean;
   isCommonFolder: boolean;
+  openWithPrefs: OpenWithPreferences;
   onClose: () => void;
   onAction: (action: string, menu: ContextMenuState) => void;
   onOpenWithApp: (entry: FileEntry, app: OpenWithApp) => void;
+  onOpenBuiltin: (entry: FileEntry) => void;
+  onSetDefaultOpenTarget: (extKey: string, target: OpenTarget) => void;
+  onOpenWithSettings: () => void;
 }
 
 export function ContextMenu({
@@ -89,9 +102,13 @@ export function ContextMenu({
   showHidden,
   isFavorite,
   isCommonFolder,
+  openWithPrefs,
   onClose,
   onAction,
   onOpenWithApp,
+  onOpenBuiltin,
+  onSetDefaultOpenTarget,
+  onOpenWithSettings,
 }: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [newSubOpen, setNewSubOpen] = useState(false);
@@ -182,7 +199,7 @@ export function ContextMenu({
   if (!menu) return null;
 
   const flipSubLeft =
-    pos.left + (menuRef.current?.offsetWidth ?? 216) + 216 > window.innerWidth;
+    pos.left + (menuRef.current?.offsetWidth ?? 216) + 268 > window.innerWidth;
 
   const trigger = (action: string) => {
     onClose();
@@ -193,6 +210,36 @@ export function ContextMenu({
     const { entry } = menu;
     const isArchive = isArchiveFile(entry);
     const archiveStem = isArchive ? getArchiveStem(entry.name) : "";
+    const builtinCat = getBuiltinCategory(entry);
+    const extKey = getFileExtensionKey(entry);
+    const resolvedTarget = resolveOpenTarget(entry, openWithPrefs);
+
+    const primaryLabel = entry.isDir
+      ? "打开"
+      : resolvedTarget.mode === "builtin"
+      ? builtinCat === "archive"
+        ? "查看压缩包内容"
+        : builtinCat === "text" ||
+          builtinCat === "markdown" ||
+          builtinCat === "table"
+        ? "内置查看 / 编辑"
+        : "内置打开"
+      : resolvedTarget.mode === "app"
+      ? `用 ${resolvedTarget.appName} 打开`
+      : "默认程序打开";
+
+    const primaryIcon = entry.isDir ? (
+      <FolderOpen className="w-4 h-4 text-amber-500" />
+    ) : resolvedTarget.mode === "builtin" ? (
+      isArchive ? (
+        <FileArchive className="w-4 h-4 text-orange-500" />
+      ) : (
+        <Sparkles className="w-4 h-4 text-sky-500" />
+      )
+    ) : (
+      <ExternalLink className="w-4 h-4 text-sky-500" />
+    );
+
     const rows: Array<
       | { sep: true }
       | {
@@ -203,26 +250,29 @@ export function ContextMenu({
           danger?: boolean;
         }
     > = [
-      ...(isArchive
+      {
+        id: "open",
+        label: primaryLabel,
+        kbd: "Enter",
+        icon: primaryIcon,
+      },
+      ...(!entry.isDir && resolvedTarget.mode === "builtin"
         ? [
             {
-              id: "view-archive",
-              label: "查看压缩包内容",
-              kbd: "Enter",
-              icon: <FileArchive className="w-4 h-4 text-orange-500" />,
+              id: "open-default",
+              label: "用系统默认程序打开",
+              icon: <ExternalLink className="w-4 h-4 text-sky-500" />,
+            },
+          ]
+        : !entry.isDir && builtinCat
+        ? [
+            {
+              id: "open-builtin",
+              label: isArchive ? "查看压缩包内容" : "用 NovaFiles 内置打开",
+              icon: <Sparkles className="w-4 h-4 text-sky-500" />,
             },
           ]
         : []),
-      {
-        id: isArchive ? "open-default" : "open",
-        label: entry.isDir ? "打开" : "默认程序打开",
-        kbd: isArchive ? undefined : "Enter",
-        icon: entry.isDir ? (
-          <FolderOpen className="w-4 h-4 text-amber-500" />
-        ) : (
-          <ExternalLink className="w-4 h-4 text-sky-500" />
-        ),
-      },
       ...(entry.isDir
         ? [
             {
@@ -430,7 +480,14 @@ export function ContextMenu({
             </button>
           );
 
-          if ((item.id === "open" || item.id === "open-default") && !entry.isDir) {
+          if (item.id === "open" && !entry.isDir) {
+            const isBuiltinActive = isSameOpenTarget(resolvedTarget, {
+              mode: "builtin",
+            });
+            const isSystemActive = isSameOpenTarget(resolvedTarget, {
+              mode: "system",
+            });
+
             return (
               <div key="open-with-group">
                 {rowBtn}
@@ -468,7 +525,96 @@ export function ContextMenu({
                       }
                       className={`absolute z-50 ${flipSubLeft ? "pr-1" : "pl-1"}`}
                     >
-                      <div className="w-52 rounded-xl p-1.5 fm-surface-solid text-xs select-none">
+                      <div className="w-64 rounded-xl p-1.5 fm-surface-solid text-xs select-none">
+                        {builtinCat && (
+                          <div className="group flex items-center gap-1 rounded-lg fm-hover px-1.5 py-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onClose();
+                                onOpenBuiltin(entry);
+                              }}
+                              className="flex-1 min-w-0 flex items-center gap-2 text-left py-0.5"
+                            >
+                              <Sparkles className="w-3.5 h-3.5 shrink-0 text-sky-500" />
+                              <span className="truncate font-medium">
+                                NovaFiles 内置打开
+                              </span>
+                            </button>
+                            {extKey && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onSetDefaultOpenTarget(extKey, {
+                                    mode: "builtin",
+                                  });
+                                }}
+                                className={`px-1.5 py-0.5 rounded text-[10px] shrink-0 transition ${
+                                  isBuiltinActive
+                                    ? "font-semibold"
+                                    : "opacity-0 group-hover:opacity-100 border"
+                                }`}
+                                style={
+                                  isBuiltinActive
+                                    ? {
+                                        background: "var(--fm-accent-soft)",
+                                        color: "var(--fm-accent)",
+                                      }
+                                    : { borderColor: "var(--fm-border-strong)" }
+                                }
+                              >
+                                {isBuiltinActive ? "默认" : "设为默认"}
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="group flex items-center gap-1 rounded-lg fm-hover px-1.5 py-1">
+                          <button
+                            type="button"
+                            onClick={() => trigger("open-default")}
+                            className="flex-1 min-w-0 flex items-center gap-2 text-left py-0.5"
+                          >
+                            <ExternalLink
+                              className="w-3.5 h-3.5 shrink-0"
+                              style={{ color: "var(--fm-text-muted)" }}
+                            />
+                            <span className="truncate">系统默认程序</span>
+                          </button>
+                          {extKey && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onSetDefaultOpenTarget(extKey, {
+                                  mode: "system",
+                                });
+                              }}
+                              className={`px-1.5 py-0.5 rounded text-[10px] shrink-0 transition ${
+                                isSystemActive
+                                  ? "font-semibold"
+                                  : "opacity-0 group-hover:opacity-100 border"
+                              }`}
+                              style={
+                                isSystemActive
+                                  ? {
+                                      background: "var(--fm-accent-soft)",
+                                      color: "var(--fm-accent)",
+                                    }
+                                  : { borderColor: "var(--fm-border-strong)" }
+                              }
+                            >
+                              {isSystemActive ? "默认" : "设为默认"}
+                            </button>
+                          )}
+                        </div>
+
+                        <div
+                          className="my-1 border-t"
+                          style={{ borderColor: "var(--fm-border)" }}
+                        />
+
                         {openWithLoading ? (
                           <div
                             className="px-2.5 py-1.5"
@@ -481,40 +627,98 @@ export function ContextMenu({
                             className="px-2.5 py-1.5"
                             style={{ color: "var(--fm-text-subtle)" }}
                           >
-                            无直接关联应用
+                            无其他关联应用
                           </div>
                         ) : (
-                          openWithApps.map((app) => (
-                              <button
+                          openWithApps.map((app) => {
+                            const appTarget: OpenTarget = {
+                              mode: "app",
+                              appName: app.name,
+                              exePath: app.exePath,
+                              command: app.command,
+                            };
+                            const isAppDefault = isSameOpenTarget(
+                              resolvedTarget,
+                              appTarget
+                            );
+                            return (
+                              <div
                                 key={app.exePath}
-                                type="button"
-                                onClick={() => {
-                                  onClose();
-                                  onOpenWithApp(entry, app);
-                                }}
-                                title={app.exePath}
-                                className="w-full px-2.5 py-1.5 rounded-lg fm-hover flex items-center gap-2 text-left transition"
+                                className="group flex items-center gap-1 rounded-lg fm-hover px-1.5 py-1"
                               >
-                                {app.iconDataUrl ? (
-                                  <img
-                                    src={app.iconDataUrl}
-                                    alt=""
-                                    className="w-4 h-4 shrink-0 object-contain"
-                                  />
-                                ) : (
-                                  <ExternalLink
-                                    className="w-3.5 h-3.5 shrink-0"
-                                    style={{ color: "var(--fm-accent)" }}
-                                  />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onClose();
+                                    onOpenWithApp(entry, app);
+                                  }}
+                                  title={app.exePath}
+                                  className="flex-1 min-w-0 flex items-center gap-2 text-left py-0.5"
+                                >
+                                  {app.iconDataUrl ? (
+                                    <img
+                                      src={app.iconDataUrl}
+                                      alt=""
+                                      className="w-4 h-4 shrink-0 object-contain"
+                                    />
+                                  ) : (
+                                    <ExternalLink
+                                      className="w-3.5 h-3.5 shrink-0"
+                                      style={{ color: "var(--fm-accent)" }}
+                                    />
+                                  )}
+                                  <span className="truncate">{app.name}</span>
+                                </button>
+                                {extKey && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onSetDefaultOpenTarget(extKey, appTarget);
+                                    }}
+                                    className={`px-1.5 py-0.5 rounded text-[10px] shrink-0 transition ${
+                                      isAppDefault
+                                        ? "font-semibold"
+                                        : "opacity-0 group-hover:opacity-100 border"
+                                    }`}
+                                    style={
+                                      isAppDefault
+                                        ? {
+                                            background: "var(--fm-accent-soft)",
+                                            color: "var(--fm-accent)",
+                                          }
+                                        : { borderColor: "var(--fm-border-strong)" }
+                                    }
+                                    title={`双击 .${extKey} 文件时默认用 ${app.name} 打开`}
+                                  >
+                                    {isAppDefault ? "默认" : "设为默认"}
+                                  </button>
                                 )}
-                                <span className="truncate">{app.name}</span>
-                              </button>
-                          ))
+                              </div>
+                            );
+                          })
                         )}
+
                         <div
                           className="my-1 border-t"
                           style={{ borderColor: "var(--fm-border)" }}
                         />
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onClose();
+                            onOpenWithSettings();
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded-lg fm-hover flex items-center gap-2 text-left transition"
+                        >
+                          <SlidersHorizontal
+                            className="w-3.5 h-3.5 shrink-0"
+                            style={{ color: "var(--fm-accent)" }}
+                          />
+                          <span>默认打开方式设置...</span>
+                        </button>
+
                         <button
                           type="button"
                           onClick={() => trigger("open-with-dialog")}

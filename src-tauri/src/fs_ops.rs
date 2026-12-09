@@ -1,6 +1,6 @@
 use crate::models::{
     BatchRenamePair, BatchRenameResult, DirSnapshot, FileEntry, FileOpProgress, SearchProgress,
-    SearchResult, TextPreview,
+    SearchResult, TextDocument, TextPreview,
 };
 use chrono::{DateTime, Local};
 use jwalk::WalkDir;
@@ -332,6 +332,242 @@ where
     })
 }
 
+#[cfg(windows)]
+mod text_cp {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+
+        fn WideCharToMultiByte(
+            code_page: u32,
+            dw_flags: u32,
+            lp_wide_char_str: *const u16,
+            cch_wide_char: i32,
+            lp_multi_byte_str: *mut u8,
+            cb_multi_byte: i32,
+            lp_default_char: *const u8,
+            lp_used_default_char: *mut i32,
+        ) -> i32;
+    }
+
+    pub fn multi_byte_to_string(code_page: u32, bytes: &[u8]) -> Option<String> {
+        if bytes.is_empty() {
+            return Some(String::new());
+        }
+        let src_len = i32::try_from(bytes.len()).ok()?;
+        unsafe {
+            let needed = MultiByteToWideChar(
+                code_page,
+                0x0000_0008, // MB_ERR_INVALID_CHARS
+                bytes.as_ptr(),
+                src_len,
+                std::ptr::null_mut(),
+                0,
+            );
+            if needed <= 0 {
+                return None;
+            }
+            let mut wide = vec![0u16; needed as usize];
+            let written = MultiByteToWideChar(
+                code_page,
+                0x0000_0008,
+                bytes.as_ptr(),
+                src_len,
+                wide.as_mut_ptr(),
+                needed,
+            );
+            if written <= 0 {
+                return None;
+            }
+            Some(String::from_utf16_lossy(&wide[..written as usize]))
+        }
+    }
+
+    pub fn string_to_multi_byte(code_page: u32, text: &str) -> Result<Vec<u8>, String> {
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let src_len = i32::try_from(wide.len()).map_err(|_| "文本过长，超出编码范围".to_string())?;
+        unsafe {
+            let mut used_default: i32 = 0;
+            let needed = WideCharToMultiByte(
+                code_page,
+                0x0000_0400, // WC_NO_BEST_FIT_CHARS
+                wide.as_ptr(),
+                src_len,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                &mut used_default,
+            );
+            if needed <= 0 {
+                return Err("无法将文本转换为 GBK 编码".to_string());
+            }
+            if used_default != 0 {
+                return Err("文本包含 GBK 不支持的字符，请将右下角编码切换为 UTF-8 后再保存".to_string());
+            }
+            let mut out = vec![0u8; needed as usize];
+            let mut used_default2: i32 = 0;
+            let written = WideCharToMultiByte(
+                code_page,
+                0x0000_0400,
+                wide.as_ptr(),
+                src_len,
+                out.as_mut_ptr(),
+                needed,
+                std::ptr::null(),
+                &mut used_default2,
+            );
+            if written <= 0 || used_default2 != 0 {
+                return Err("文本包含 GBK 不支持的字符，请将右下角编码切换为 UTF-8 后再保存".to_string());
+            }
+            out.truncate(written as usize);
+            Ok(out)
+        }
+    }
+}
+
+fn decode_utf16_slice(bytes: &[u8], little_endian: bool) -> String {
+    let pair_len = bytes.len() / 2;
+    let mut units = Vec::with_capacity(pair_len);
+    for chunk in bytes.chunks_exact(2) {
+        let val = if little_endian {
+            u16::from_le_bytes([chunk[0], chunk[1]])
+        } else {
+            u16::from_be_bytes([chunk[0], chunk[1]])
+        };
+        units.push(val);
+    }
+    String::from_utf16_lossy(&units)
+}
+
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    let len = bytes.len();
+    for back in 1..=3.min(len) {
+        let start = len - back;
+        let b = bytes[start];
+        if (b & 0x80) == 0 {
+            return bytes;
+        }
+        // Check if b is a multibyte leading byte
+        if (b & 0xE0) == 0xC0 {
+            return if back < 2 { &bytes[..start] } else { bytes };
+        }
+        if (b & 0xF0) == 0xE0 {
+            return if back < 3 { &bytes[..start] } else { bytes };
+        }
+        if (b & 0xF8) == 0xF0 {
+            return if back < 4 { &bytes[..start] } else { bytes };
+        }
+    }
+    bytes
+}
+
+pub fn decode_text_bytes(bytes: &[u8], truncated: bool) -> (String, &'static str, bool) {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        let body = &bytes[3..];
+        let body = if truncated {
+            trim_incomplete_utf8_tail(body)
+        } else {
+            body
+        };
+        let check_len = body.len().min(8192);
+        if body[..check_len].contains(&0) {
+            return (String::new(), "UTF-8 BOM", true);
+        }
+        let s = String::from_utf8_lossy(body).into_owned();
+        return (s, "UTF-8 BOM", false);
+    }
+
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return (decode_utf16_slice(&bytes[2..], true), "UTF-16 LE", false);
+    }
+
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        return (decode_utf16_slice(&bytes[2..], false), "UTF-16 BE", false);
+    }
+
+    let check_len = bytes.len().min(8192);
+    if bytes[..check_len].contains(&0) {
+        return (String::new(), "UTF-8", true);
+    }
+
+    let utf8_candidate = if truncated {
+        trim_incomplete_utf8_tail(bytes)
+    } else {
+        bytes
+    };
+    if let Ok(s) = std::str::from_utf8(utf8_candidate) {
+        return (s.to_string(), "UTF-8", false);
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(s) = text_cp::multi_byte_to_string(936, bytes) {
+            return (s, "GBK", false);
+        }
+        if let Some(s) = text_cp::multi_byte_to_string(0, bytes) {
+            return (s, "GBK", false);
+        }
+    }
+
+    (String::from_utf8_lossy(bytes).into_owned(), "UTF-8", false)
+}
+
+pub fn encode_text_bytes(content: &str, encoding: &str, line_ending: &str) -> Result<Vec<u8>, String> {
+    let lf = content.replace("\r\n", "\n");
+    let normalized = if line_ending.eq_ignore_ascii_case("CRLF") {
+        lf.replace('\n', "\r\n")
+    } else {
+        lf
+    };
+
+    match encoding {
+        "UTF-8" | "" => Ok(normalized.into_bytes()),
+        "UTF-8 BOM" => {
+            let mut out = Vec::with_capacity(3 + normalized.len());
+            out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            out.extend_from_slice(normalized.as_bytes());
+            Ok(out)
+        }
+        "UTF-16 LE" => {
+            let mut out = Vec::with_capacity(2 + normalized.len() * 2);
+            out.extend_from_slice(&[0xFF, 0xFE]);
+            for unit in normalized.encode_utf16() {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+            Ok(out)
+        }
+        "UTF-16 BE" => {
+            let mut out = Vec::with_capacity(2 + normalized.len() * 2);
+            out.extend_from_slice(&[0xFE, 0xFF]);
+            for unit in normalized.encode_utf16() {
+                out.extend_from_slice(&unit.to_be_bytes());
+            }
+            Ok(out)
+        }
+        "GBK" => {
+            #[cfg(windows)]
+            {
+                text_cp::string_to_multi_byte(936, &normalized)
+            }
+            #[cfg(not(windows))]
+            {
+                Ok(normalized.into_bytes())
+            }
+        }
+        other => Err(format!("不支持的文本编码: {other}")),
+    }
+}
+
 pub fn read_text_preview(path: String, max_bytes: usize) -> Result<TextPreview, String> {
     let norm = normalize_path(&path);
     let p = Path::new(&norm);
@@ -353,8 +589,8 @@ pub fn read_text_preview(path: String, max_bytes: usize) -> Result<TextPreview, 
         buf.truncate(limit);
     }
 
-    let check_len = buf.len().min(4096);
-    if buf[..check_len].contains(&0) {
+    let (content, _encoding, is_binary) = decode_text_bytes(&buf, truncated);
+    if is_binary {
         return Ok(TextPreview {
             content: String::new(),
             line_count: 0,
@@ -364,7 +600,6 @@ pub fn read_text_preview(path: String, max_bytes: usize) -> Result<TextPreview, 
         });
     }
 
-    let content = String::from_utf8_lossy(&buf).into_owned();
     let line_count = content.lines().count();
 
     Ok(TextPreview {
@@ -374,6 +609,98 @@ pub fn read_text_preview(path: String, max_bytes: usize) -> Result<TextPreview, 
         is_binary: false,
         byte_size,
     })
+}
+
+pub fn read_text_file(path: String, max_bytes: usize) -> Result<TextDocument, String> {
+    let norm = normalize_path(&path);
+    let p = Path::new(&norm);
+    let meta = fs::metadata(p).map_err(|e| format!("无法读取文件信息: {e}"))?;
+    if meta.is_dir() {
+        return Err("不支持将目录作为文本打开".to_string());
+    }
+    let byte_size = meta.len();
+    let readonly = meta.permissions().readonly();
+    let limit = max_bytes.clamp(4096, 16 * 1024 * 1024);
+
+    let file = File::open(p).map_err(|e| format!("无法打开文件: {e}"))?;
+    let mut buf = Vec::with_capacity((byte_size as usize).min(limit + 1));
+    file.take((limit + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取失败: {e}"))?;
+
+    let truncated = buf.len() > limit;
+    if truncated {
+        buf.truncate(limit);
+    }
+
+    let (raw_content, encoding, is_binary) = decode_text_bytes(&buf, truncated);
+    if is_binary {
+        return Ok(TextDocument {
+            path: norm,
+            content: String::new(),
+            encoding: encoding.to_string(),
+            line_ending: "LF".to_string(),
+            line_count: 0,
+            byte_size,
+            truncated,
+            is_binary: true,
+            readonly,
+        });
+    }
+
+    let line_ending = if raw_content.contains("\r\n") {
+        "CRLF"
+    } else {
+        "LF"
+    };
+    let normalized = raw_content.replace("\r\n", "\n");
+    let line_count = if normalized.is_empty() {
+        1
+    } else {
+        normalized.split('\n').count()
+    };
+
+    Ok(TextDocument {
+        path: norm,
+        content: normalized,
+        encoding: encoding.to_string(),
+        line_ending: line_ending.to_string(),
+        line_count,
+        byte_size,
+        truncated,
+        is_binary: false,
+        readonly,
+    })
+}
+
+pub fn write_text_file(
+    path: String,
+    content: String,
+    encoding: Option<String>,
+    line_ending: Option<String>,
+) -> Result<FileEntry, String> {
+    let norm = normalize_path(&path);
+    let p = Path::new(&norm);
+    if p.exists() {
+        let meta = fs::metadata(p).map_err(|e| format!("无法读取目标文件信息: {e}"))?;
+        if meta.is_dir() {
+            return Err("目标路径是文件夹，无法写入文本".to_string());
+        }
+        if meta.permissions().readonly() {
+            return Err("文件为只读属性，无法保存".to_string());
+        }
+    } else if let Some(parent) = p.parent() {
+        if !parent.exists() {
+            return Err(format!("父目录不存在: {}", parent.to_string_lossy()));
+        }
+    }
+
+    let enc = encoding.as_deref().unwrap_or("UTF-8");
+    let le = line_ending.as_deref().unwrap_or("LF");
+    let bytes = encode_text_bytes(&content, enc, le)?;
+    fs::write(p, &bytes).map_err(|e| format!("保存文件失败: {e}"))?;
+    let meta = fs::metadata(p).map_err(|e| format!("读取保存后文件信息失败: {e}"))?;
+    Ok(build_entry(p.to_path_buf(), &meta))
 }
 
 pub fn create_folder(parent: String, name: String) -> Result<FileEntry, String> {
@@ -1817,6 +2144,73 @@ mod tests {
         let last = events.last().unwrap();
         assert!(last.done);
         assert_eq!(last.completed_bytes, 16384);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_text_document_encodings_and_roundtrip() {
+        let root = make_temp_dir("text_doc");
+
+        // UTF-8 BOM + CRLF roundtrip
+        let bom_path = root.join("bom.txt");
+        let saved_bom = write_text_file(
+            bom_path.to_string_lossy().to_string(),
+            "第一行\n第二行".to_string(),
+            Some("UTF-8 BOM".to_string()),
+            Some("CRLF".to_string()),
+        )
+        .unwrap();
+        assert!(saved_bom.size > 0);
+        let raw_bom = fs::read(&bom_path).unwrap();
+        assert!(raw_bom.starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert!(raw_bom.windows(2).any(|w| w == b"\r\n"));
+        let doc_bom = read_text_file(bom_path.to_string_lossy().to_string(), 65536).unwrap();
+        assert_eq!(doc_bom.encoding, "UTF-8 BOM");
+        assert_eq!(doc_bom.line_ending, "CRLF");
+        assert_eq!(doc_bom.content, "第一行\n第二行");
+        assert_eq!(doc_bom.line_count, 2);
+
+        // GBK roundtrip (Windows)
+        let gbk_path = root.join("gbk.txt");
+        write_text_file(
+            gbk_path.to_string_lossy().to_string(),
+            "中文编码测试,123".to_string(),
+            Some("GBK".to_string()),
+            Some("LF".to_string()),
+        )
+        .unwrap();
+        let doc_gbk = read_text_file(gbk_path.to_string_lossy().to_string(), 65536).unwrap();
+        assert_eq!(doc_gbk.encoding, "GBK");
+        assert_eq!(doc_gbk.line_ending, "LF");
+        assert_eq!(doc_gbk.content, "中文编码测试,123");
+
+        // UTF-16 LE roundtrip
+        let u16_path = root.join("u16.txt");
+        write_text_file(
+            u16_path.to_string_lossy().to_string(),
+            "Unicode 文本".to_string(),
+            Some("UTF-16 LE".to_string()),
+            Some("LF".to_string()),
+        )
+        .unwrap();
+        let doc_u16 = read_text_file(u16_path.to_string_lossy().to_string(), 65536).unwrap();
+        assert_eq!(doc_u16.encoding, "UTF-16 LE");
+        assert_eq!(doc_u16.content, "Unicode 文本");
+
+        // Binary detection
+        let bin_path = root.join("data.bin");
+        fs::write(&bin_path, [0x89u8, 0x50, 0x4E, 0x47, 0x00, 0x01, 0x02]).unwrap();
+        let doc_bin = read_text_file(bin_path.to_string_lossy().to_string(), 65536).unwrap();
+        assert!(doc_bin.is_binary);
+
+        // Truncated multibyte UTF-8 should stay UTF-8 without trailing replacement char
+        let mut trunc_bytes = "你好世界".as_bytes().to_vec();
+        trunc_bytes.pop(); // leave incomplete UTF-8 sequence at end
+        let (decoded, enc, is_bin) = decode_text_bytes(&trunc_bytes, true);
+        assert!(!is_bin);
+        assert_eq!(enc, "UTF-8");
+        assert_eq!(decoded, "你好世");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -8,6 +8,10 @@ import {
   BatchRenameModal,
 } from "./components/BatchRenameModal";
 import {
+  BuiltinViewerModal,
+  type ViewerModalCategory,
+} from "./components/BuiltinViewerModal";
+import {
   CommandPalette,
   type PaletteCommand,
 } from "./components/CommandPalette";
@@ -19,6 +23,7 @@ import { DisplaySettingsPopover } from "./components/DisplaySettingsPopover";
 import { FileOpProgressCard } from "./components/FileOpProgressCard";
 import { FilePane } from "./components/FilePane";
 import { InputDialog } from "./components/InputDialog";
+import { OpenWithSettingsModal } from "./components/OpenWithSettingsModal";
 import { PreviewPanel } from "./components/PreviewPanel";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
@@ -36,11 +41,16 @@ import {
   getArchiveStem,
   getFolderTitle,
   getParentPath,
-  isArchiveFile,
   NEW_FILE_PRESETS,
   suggestUniqueName,
   THIS_PC,
 } from "./lib/api";
+import {
+  DEFAULT_OPEN_WITH_PREFS,
+  describeOpenTarget,
+  getBuiltinCategory,
+  resolveOpenTarget,
+} from "./lib/builtinFormats";
 import type {
   ClipboardState,
   ColumnWidths,
@@ -50,6 +60,8 @@ import type {
   FileEntry,
   FileOpProgress,
   FilterKind,
+  OpenTarget,
+  OpenWithPreferences,
   PaneState,
   QuickFolder,
   SearchProgress,
@@ -67,6 +79,7 @@ const COL_WIDTHS_KEY = "novafiles.colWidths.v1";
 const PREVIEW_OPEN_KEY = "novafiles.previewOpen.v1";
 const SHOW_HIDDEN_KEY = "novafiles.showHidden.v1";
 const DISPLAY_SETTINGS_KEY = "novafiles.displaySettings.v1";
+const OPEN_WITH_PREFS_KEY = "novafiles.openWithPrefs.v1";
 
 const DEFAULT_DISPLAY_SETTINGS: DisplaySettings = {
   fontSize: 13,
@@ -195,6 +208,27 @@ export function App() {
   const [batchTargets, setBatchTargets] = useState<FileEntry[] | null>(null);
   const [archiveViewPath, setArchiveViewPath] = useState<string | null>(null);
   const [compressTargets, setCompressTargets] = useState<FileEntry[] | null>(null);
+  const [viewerState, setViewerState] = useState<{
+    entry: FileEntry;
+    category: ViewerModalCategory;
+    siblings: FileEntry[];
+  } | null>(null);
+  const [openWithPrefs, setOpenWithPrefs] = useState<OpenWithPreferences>(() => {
+    try {
+      const raw = localStorage.getItem(OPEN_WITH_PREFS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<OpenWithPreferences>;
+        return {
+          extensions: parsed.extensions ?? {},
+          categories: parsed.categories ?? {},
+        };
+      }
+    } catch {
+      // ignore invalid storage
+    }
+    return DEFAULT_OPEN_WITH_PREFS;
+  });
+  const [openWithSettingsOpen, setOpenWithSettingsOpen] = useState(false);
   const [inputDialog, setInputDialog] = useState<{
     title: string;
     initialValue: string;
@@ -299,6 +333,14 @@ export function App() {
       // ignore storage errors
     }
   }, [displaySettings]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(OPEN_WITH_PREFS_KEY, JSON.stringify(openWithPrefs));
+    } catch {
+      // ignore storage errors
+    }
+  }, [openWithPrefs]);
 
   useEffect(() => {
     if (commonFolders === null) {
@@ -746,6 +788,33 @@ export function App() {
     [activeTab.activePaneIdx, activeTab.id, loadPaneDirectory]
   );
 
+  const openBuiltinViewer = useCallback(
+    (paneIdx: 0 | 1, entry: FileEntry) => {
+      const cat = getBuiltinCategory(entry);
+      if (!cat) {
+        api.openWithDefault(entry.path).catch((err) =>
+          pushToast(`打开失败: ${String(err)}`, "error")
+        );
+        return;
+      }
+      if (cat === "archive") {
+        setArchiveViewPath(entry.path);
+        return;
+      }
+      const list =
+        searchEntries && searchQuery.trim()
+          ? searchEntries
+          : activeTab.panes[paneIdx]?.entries || [];
+      const siblings = list.filter((e) => getBuiltinCategory(e) === cat);
+      setViewerState({
+        entry,
+        category: cat,
+        siblings: siblings.length > 0 ? siblings : [entry],
+      });
+    },
+    [activeTab.panes, pushToast, searchEntries, searchQuery]
+  );
+
   const handleOpenEntry = useCallback(
     async (paneIdx: 0 | 1, entry: FileEntry) => {
       if (entry.isDir) {
@@ -753,17 +822,80 @@ export function App() {
         loadPaneDirectory(activeTab.id, paneIdx, entry.path, {
           clearAnalyzer: true,
         });
-      } else if (isArchiveFile(entry)) {
-        setArchiveViewPath(entry.path);
-      } else {
-        try {
+        return;
+      }
+      const target = resolveOpenTarget(entry, openWithPrefs);
+      if (target.mode === "builtin") {
+        openBuiltinViewer(paneIdx, entry);
+        return;
+      }
+      try {
+        if (target.mode === "app") {
+          await api.openWithApp(entry.path, target.exePath, target.command);
+        } else {
           await api.openWithDefault(entry.path);
-        } catch (err) {
-          pushToast(`打开失败: ${String(err)}`, "error");
         }
+      } catch (err) {
+        pushToast(`打开失败: ${String(err)}`, "error");
       }
     },
-    [activeTab.id, loadPaneDirectory, pushToast]
+    [
+      activeTab.id,
+      loadPaneDirectory,
+      openBuiltinViewer,
+      openWithPrefs,
+      pushToast,
+    ]
+  );
+
+  const handleSetDefaultOpenTarget = useCallback(
+    (extKey: string, target: OpenTarget) => {
+      if (!extKey) return;
+      setOpenWithPrefs((prev) => ({
+        ...prev,
+        extensions: {
+          ...prev.extensions,
+          [extKey]: target,
+        },
+      }));
+      pushToast(
+        `已将 .${extKey} 默认打开方式设为「${describeOpenTarget(target, null)}」`,
+        "success"
+      );
+    },
+    [pushToast]
+  );
+
+  const handleViewerFileSaved = useCallback(
+    (updated: FileEntry) => {
+      const replaceEntry = (list: FileEntry[]) =>
+        list.map((item) =>
+          item.path.toLowerCase() === updated.path.toLowerCase() ? updated : item
+        );
+      setTabs((prev) =>
+        prev.map((t) => ({
+          ...t,
+          panes: [
+            { ...t.panes[0], entries: replaceEntry(t.panes[0].entries) },
+            { ...t.panes[1], entries: replaceEntry(t.panes[1].entries) },
+          ],
+        }))
+      );
+      setSearchEntries((prev) => (prev ? replaceEntry(prev) : null));
+      setViewerState((prev) =>
+        prev
+          ? {
+              ...prev,
+              entry:
+                prev.entry.path.toLowerCase() === updated.path.toLowerCase()
+                  ? updated
+                  : prev.entry,
+              siblings: replaceEntry(prev.siblings),
+            }
+          : null
+      );
+    },
+    []
   );
 
   const selectedEntries = useMemo(() => {
@@ -1342,6 +1474,9 @@ export function App() {
           case "open":
             await handleOpenEntry(activeTab.activePaneIdx, entry);
             break;
+          case "open-builtin":
+            openBuiltinViewer(activeTab.activePaneIdx, entry);
+            break;
           case "view-archive":
             setArchiveViewPath(entry.path);
             break;
@@ -1547,6 +1682,7 @@ export function App() {
       loadPaneDirectory,
       navigateActivePane,
       openBatchRename,
+      openBuiltinViewer,
       pushToast,
       refreshActivePane,
       refreshSystemRoots,
@@ -1614,11 +1750,31 @@ export function App() {
     [activeTab.panes]
   );
 
+  const modalActive = Boolean(
+    viewerState ||
+      openWithSettingsOpen ||
+      archiveViewPath ||
+      compressTargets ||
+      batchTargets ||
+      commonFoldersModalOpen ||
+      updateModalOpen ||
+      inputDialog ||
+      confirmDialog ||
+      commandOpen
+  );
+
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (document.activeElement as HTMLElement | null)?.tagName || "";
       const typing = tag === "INPUT" || tag === "TEXTAREA";
+
+      if (modalActive) {
+        if (e.key === "Escape" && commandOpen) {
+          setCommandOpen(false);
+        }
+        return;
+      }
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -1757,6 +1913,8 @@ export function App() {
     handleRenameEntry,
     handleTrashPaths,
     loadPaneDirectory,
+    modalActive,
+    commandOpen,
     navigateActivePane,
     primarySelected,
     pushToast,
@@ -1835,6 +1993,12 @@ export function App() {
         label: "字体与图标大小设置",
         hint: "Display",
         run: () => setDisplaySettingsOpen(true),
+      },
+      {
+        id: "open-with-settings",
+        label: "文件默认打开方式设置",
+        hint: "Open With",
+        run: () => setOpenWithSettingsOpen(true),
       },
     ],
     [
@@ -2183,6 +2347,7 @@ export function App() {
             ? isCommonFolderPath(contextMenu.entry.path)
             : false
         }
+        openWithPrefs={openWithPrefs}
         onClose={() => setContextMenu(null)}
         onAction={handleContextAction}
         onOpenWithApp={(entry, app) => {
@@ -2190,6 +2355,40 @@ export function App() {
             .openWithApp(entry.path, app.exePath, app.command)
             .catch((err) => pushToast(String(err), "error"));
         }}
+        onOpenBuiltin={(entry) =>
+          openBuiltinViewer(activeTab.activePaneIdx, entry)
+        }
+        onSetDefaultOpenTarget={handleSetDefaultOpenTarget}
+        onOpenWithSettings={() => setOpenWithSettingsOpen(true)}
+      />
+
+      <BuiltinViewerModal
+        open={Boolean(viewerState)}
+        entry={viewerState?.entry ?? null}
+        category={viewerState?.category ?? null}
+        siblings={viewerState?.siblings ?? []}
+        onSelectEntry={(nextEntry) =>
+          setViewerState((prev) => (prev ? { ...prev, entry: nextEntry } : null))
+        }
+        onClose={() => setViewerState(null)}
+        onOpenExternal={(entry) => {
+          api.openWithDefault(entry.path).catch((err) =>
+            pushToast(`外部程序打开失败: ${String(err)}`, "error")
+          );
+        }}
+        onSaved={handleViewerFileSaved}
+        onToast={pushToast}
+      />
+
+      <OpenWithSettingsModal
+        open={openWithSettingsOpen}
+        prefs={openWithPrefs}
+        onChange={setOpenWithPrefs}
+        onResetAll={() => {
+          setOpenWithPrefs(DEFAULT_OPEN_WITH_PREFS);
+          pushToast("已恢复所有文件默认打开方式设置", "success");
+        }}
+        onClose={() => setOpenWithSettingsOpen(false)}
       />
 
       <BatchRenameModal
@@ -2301,6 +2500,7 @@ export function App() {
           setDisplaySettings(DEFAULT_DISPLAY_SETTINGS);
           pushToast("已恢复默认字体与图标大小");
         }}
+        onOpenWithSettings={() => setOpenWithSettingsOpen(true)}
         onClose={() => setDisplaySettingsOpen(false)}
       />
 

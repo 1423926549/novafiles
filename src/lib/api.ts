@@ -13,6 +13,7 @@ import type {
   SearchResult,
   SpaceAnalysis,
   SpaceChild,
+  TextDocument,
   TextPreview,
 } from "../types/explorer";
 
@@ -49,6 +50,14 @@ export const api = {
     invoke<SpaceChild[]>("get_space_children", { path }),
   readTextPreview: (path: string, maxBytes = 96 * 1024) =>
     invoke<TextPreview>("read_text_preview", { path, maxBytes }),
+  readTextFile: (path: string, maxBytes = 2 * 1024 * 1024) =>
+    invoke<TextDocument>("read_text_file", { path, maxBytes }),
+  writeTextFile: (
+    path: string,
+    content: string,
+    encoding?: string,
+    lineEnding?: string
+  ) => invoke<FileEntry>("write_text_file", { path, content, encoding, lineEnding }),
   createFolder: (parent: string, name: string) =>
     invoke<FileEntry>("create_folder", { parent, name }),
   createFile: (parent: string, name: string, content?: string) =>

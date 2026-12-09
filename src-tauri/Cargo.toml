@@ -1,6 +1,6 @@
 [package]
 name = "novafiles"
-version = "0.1.5"
+version = "0.1.6"
 description = "NovaFiles - Fast Fluent Windows File Manager"
 authors = ["NovaFiles"]
 edition = "2021"

@@ -1,4 +1,12 @@
-import { Minus, Plus, RotateCcw, Type, X } from "lucide-react";
+import {
+  ChevronRight,
+  Minus,
+  Plus,
+  RotateCcw,
+  SlidersHorizontal,
+  Type,
+  X,
+} from "lucide-react";
 import { useEffect, useRef } from "react";
 import type { DisplaySettings } from "../types/explorer";
 
@@ -8,6 +16,7 @@ interface DisplaySettingsPopoverProps {
   triggerRef: React.RefObject<HTMLButtonElement | null>;
   onChange: (next: DisplaySettings) => void;
   onReset: () => void;
+  onOpenWithSettings?: () => void;
   onClose: () => void;
 }
 
@@ -32,6 +41,7 @@ export function DisplaySettingsPopover({
   triggerRef,
   onChange,
   onReset,
+  onOpenWithSettings,
   onClose,
 }: DisplaySettingsPopoverProps) {
   const panelRef = useRef<HTMLDivElement | null>(null);
@@ -247,6 +257,31 @@ export function DisplaySettingsPopover({
           })}
         </div>
       </div>
+
+      {/* Open-with preferences shortcut */}
+      {onOpenWithSettings && (
+        <button
+          type="button"
+          onClick={() => {
+            onClose();
+            onOpenWithSettings();
+          }}
+          className="w-full px-3 py-2 rounded-xl border fm-hover flex items-center justify-between text-left transition"
+          style={{ borderColor: "var(--fm-border)" }}
+        >
+          <span className="flex items-center gap-2 font-medium">
+            <SlidersHorizontal
+              className="w-3.5 h-3.5"
+              style={{ color: "var(--fm-accent)" }}
+            />
+            <span>文件默认打开方式设置</span>
+          </span>
+          <ChevronRight
+            className="w-3.5 h-3.5"
+            style={{ color: "var(--fm-text-subtle)" }}
+          />
+        </button>
+      )}
 
       {/* Footer */}
       <div
