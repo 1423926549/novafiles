@@ -54,6 +54,8 @@ const FAVORITES_KEY = "novafiles.favorites.v1";
 const COMMON_FOLDERS_KEY = "novafiles.commonFolders.v1";
 const THEME_KEY = "novafiles.theme.v1";
 const COL_WIDTHS_KEY = "novafiles.colWidths.v1";
+const PREVIEW_OPEN_KEY = "novafiles.previewOpen.v1";
+const SHOW_HIDDEN_KEY = "novafiles.showHidden.v1";
 
 const DEFAULT_COL_WIDTHS: ColumnWidths = {
   name: 360,
@@ -143,8 +145,20 @@ export function App() {
     return DEFAULT_COL_WIDTHS;
   });
   const [activeTabId, setActiveTabId] = useState("tab-1");
-  const [previewOpen, setPreviewOpen] = useState(true);
-  const [showHidden, setShowHidden] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(() => {
+    try {
+      return localStorage.getItem(PREVIEW_OPEN_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [showHidden, setShowHidden] = useState(() => {
+    try {
+      return localStorage.getItem(SHOW_HIDDEN_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
 
   const [searchQuery, setSearchQuery] = useState("");
   const [searchRecursive, setSearchRecursive] = useState(true);
@@ -208,6 +222,22 @@ export function App() {
   useEffect(() => {
     localStorage.setItem(FAVORITES_KEY, JSON.stringify(favorites));
   }, [favorites]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(PREVIEW_OPEN_KEY, String(previewOpen));
+    } catch {
+      // ignore storage errors
+    }
+  }, [previewOpen]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SHOW_HIDDEN_KEY, String(showHidden));
+    } catch {
+      // ignore storage errors
+    }
+  }, [showHidden]);
 
   useEffect(() => {
     if (commonFolders === null) {
@@ -1680,7 +1710,7 @@ export function App() {
 
         <PreviewPanel
           open={previewOpen}
-          entry={primarySelected}
+          entry={previewOpen ? primarySelected : null}
           isFavorite={
             primarySelected ? isFavoritePath(primarySelected.path) : false
           }

@@ -12,7 +12,7 @@ use models::{
 use space_analyzer::SpaceState;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tauri::{Emitter, State};
+use tauri::{Emitter, Manager, State};
 
 pub struct SearchState(pub Arc<AtomicU64>);
 
@@ -238,6 +238,32 @@ async fn reveal_in_explorer(path: String) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                let monitor = window
+                    .current_monitor()
+                    .ok()
+                    .flatten()
+                    .or_else(|| window.primary_monitor().ok().flatten());
+                if let Some(m) = monitor {
+                    let scale = m.scale_factor().max(1.0);
+                    let work = m.work_area();
+                    let work_w = work.size.width as f64 / scale;
+                    let work_h = work.size.height as f64 / scale;
+                    let target_w = (work_w * 0.78)
+                        .clamp(800.0, 1520.0)
+                        .min((work_w - 48.0).max(640.0));
+                    let target_h = (work_h * 0.82)
+                        .clamp(540.0, 960.0)
+                        .min((work_h - 48.0).max(480.0));
+                    let _ = window.set_size(tauri::LogicalSize::new(target_w, target_h));
+                    let _ = window.center();
+                }
+                let _ = window.maximize();
+                let _ = window.show();
+            }
+            Ok(())
+        })
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .manage(SearchState(Arc::new(AtomicU64::new(0))))

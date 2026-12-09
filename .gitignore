@@ -9,5 +9,6 @@ src-tauri/gen/
 .env
 .env.*
 latest.json
+tmp/
 .DS_Store
 Thumbs.db

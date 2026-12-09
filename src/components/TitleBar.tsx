@@ -1,7 +1,7 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowUpCircle,
-  FolderCheck,
+  Copy,
   Minus,
   Moon,
   Plus,
@@ -10,7 +10,8 @@ import {
   Sun,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import appIcon from "../assets/app-icon.png";
 import type { TabState } from "../types/explorer";
 import type { UpdateStatus } from "./UpdateModal";
 
@@ -40,6 +41,32 @@ export function TitleBar({
   onOpenUpdate,
 }: TitleBarProps) {
   const [maximized, setMaximized] = useState(false);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let mounted = true;
+    (async () => {
+      try {
+        const win = getCurrentWindow();
+        const isMax = await win.isMaximized();
+        if (mounted) setMaximized(isMax);
+        unlisten = await win.onResized(async () => {
+          try {
+            const next = await win.isMaximized();
+            if (mounted) setMaximized(next);
+          } catch {
+            // ignore outside tauri
+          }
+        });
+      } catch {
+        // ignore outside tauri
+      }
+    })();
+    return () => {
+      mounted = false;
+      unlisten?.();
+    };
+  }, []);
 
   const handleMinimize = async () => {
     try {
@@ -80,12 +107,12 @@ export function TitleBar({
           data-tauri-drag-region
           className="flex items-center gap-2 pr-2 pb-1.5 shrink-0"
         >
-          <div
-            className="w-6 h-6 rounded-lg fm-btn-primary flex items-center justify-center shadow-sm"
+          <img
+            src={appIcon}
+            alt="NovaFiles"
+            className="w-6 h-6 rounded-md object-contain shrink-0"
             data-tauri-drag-region
-          >
-            <FolderCheck className="w-3.5 h-3.5" />
-          </div>
+          />
           <span
             data-tauri-drag-region
             className="font-semibold text-xs tracking-wide"
@@ -213,7 +240,11 @@ export function TitleBar({
           title={maximized ? "还原窗口" : "最大化"}
           className="w-8 h-7 rounded-md fm-hover flex items-center justify-center transition"
         >
-          <Square className="w-3 h-3" />
+          {maximized ? (
+            <Copy className="w-3 h-3 -scale-x-100" />
+          ) : (
+            <Square className="w-3 h-3" />
+          )}
         </button>
         <button
           type="button"
