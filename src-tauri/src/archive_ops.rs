@@ -20,6 +20,87 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[cfg(windows)]
+mod win_cp {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+
+    pub fn multi_byte_to_string(code_page: u32, bytes: &[u8]) -> Option<String> {
+        if bytes.is_empty() {
+            return Some(String::new());
+        }
+        let src_len = i32::try_from(bytes.len()).ok()?;
+        unsafe {
+            let needed = MultiByteToWideChar(
+                code_page,
+                0x0000_0008, // MB_ERR_INVALID_CHARS
+                bytes.as_ptr(),
+                src_len,
+                std::ptr::null_mut(),
+                0,
+            );
+            if needed <= 0 {
+                return None;
+            }
+            let mut wide = vec![0u16; needed as usize];
+            let written = MultiByteToWideChar(
+                code_page,
+                0x0000_0008,
+                bytes.as_ptr(),
+                src_len,
+                wide.as_mut_ptr(),
+                needed,
+            );
+            if written <= 0 {
+                return None;
+            }
+            Some(String::from_utf16_lossy(&wide[..written as usize]))
+        }
+    }
+}
+
+/// Decodes piped stdout/stderr from Windows console tools (`tar.exe` / `bsdtar`),
+/// which emit text in the system ANSI code page (`CP_ACP`, e.g. GBK/936 on Chinese Windows).
+fn decode_system_output(bytes: &[u8]) -> String {
+    #[cfg(windows)]
+    {
+        if let Some(s) = win_cp::multi_byte_to_string(0, bytes) {
+            return s;
+        }
+        if let Some(s) = win_cp::multi_byte_to_string(936, bytes) {
+            return s;
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Decodes raw path bytes inside `.zip` / `.tar` archives: prefers valid UTF-8,
+/// then falls back to Windows ANSI (`CP_ACP`) and GBK (`936`) for legacy Chinese archives.
+fn decode_archive_bytes(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    #[cfg(windows)]
+    {
+        if let Some(s) = win_cp::multi_byte_to_string(0, bytes) {
+            return s;
+        }
+        if let Some(s) = win_cp::multi_byte_to_string(936, bytes) {
+            return s;
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArchiveKind {
     Zip,
@@ -262,7 +343,7 @@ fn list_via_system_tar(archive_path: &Path) -> Result<Vec<ArchiveEntry>, String>
         .map_err(|e| format!("无法调用系统 tar.exe 读取压缩包: {e}"))?;
 
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let err = decode_system_output(&out.stderr).trim().to_string();
         return Err(if err.is_empty() {
             "读取压缩包目录失败，可能已损坏或受密码保护".to_string()
         } else {
@@ -270,7 +351,7 @@ fn list_via_system_tar(archive_path: &Path) -> Result<Vec<ArchiveEntry>, String>
         });
     }
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = decode_system_output(&out.stdout);
     let mut entries = Vec::new();
     for line in stdout.lines() {
         if let Some(entry) = parse_bsdtar_line(line) {
@@ -285,7 +366,7 @@ fn list_via_system_tar(archive_path: &Path) -> Result<Vec<ArchiveEntry>, String>
             .output()
             .map_err(|e| format!("无法调用系统 tar.exe 读取压缩包: {e}"))?;
         if fallback.status.success() {
-            for line in String::from_utf8_lossy(&fallback.stdout).lines() {
+            for line in decode_system_output(&fallback.stdout).lines() {
                 let raw = line.trim();
                 let is_dir = raw.ends_with('/') || raw.ends_with('\\');
                 if let Some(norm) = normalize_archive_path(raw) {
@@ -310,10 +391,7 @@ fn collect_raw_tar_entries<R: io::Read>(mut archive: TarArchive<R>) -> Result<Ve
         let is_dir = header.entry_type().is_dir();
         let size = header.size().unwrap_or(0);
         let mtime = header.mtime().unwrap_or(0);
-        let path_cow = entry
-            .path()
-            .map_err(|e| format!("读取 TAR 条目路径失败: {e}"))?;
-        let raw_str = path_cow.to_string_lossy();
+        let raw_str = decode_archive_bytes(&entry.path_bytes());
         if let Some(norm) = normalize_archive_path(&raw_str) {
             list.push(make_entry(
                 norm,
@@ -330,7 +408,7 @@ fn collect_raw_tar_entries<R: io::Read>(mut archive: TarArchive<R>) -> Result<Ve
 fn zip_entry_name<R: io::Read>(zf: &zip::read::ZipFile<'_, R>) -> String {
     match zf.name() {
         Ok(cow) => cow.into_owned(),
-        Err(_) => String::from_utf8_lossy(zf.name_raw()).into_owned(),
+        Err(_) => decode_archive_bytes(zf.name_raw()),
     }
 }
 
@@ -439,11 +517,7 @@ fn extract_tar_reader<R: io::Read>(
         if !is_dir && !entry_type.is_file() {
             continue;
         }
-        let raw_str = entry
-            .path()
-            .map_err(|e| format!("读取条目路径失败: {e}"))?
-            .to_string_lossy()
-            .to_string();
+        let raw_str = decode_archive_bytes(&entry.path_bytes());
         let Some(rel) = sanitize_rel_path(&raw_str) else {
             continue;
         };
@@ -551,7 +625,7 @@ pub fn extract_archive(
                     .output()
                     .map_err(|e| format!("读取压缩包索引失败: {e}"))?;
                 if list_out.status.success() {
-                    for line in String::from_utf8_lossy(&list_out.stdout).lines() {
+                    for line in decode_system_output(&list_out.stdout).lines() {
                         let raw = line.trim_end_matches(['\r', '\n']);
                         let is_dir = raw.ends_with('/') || raw.ends_with('\\');
                         if let Some(norm) = normalize_archive_path(raw) {
@@ -581,7 +655,7 @@ pub fn extract_archive(
                 .output()
                 .map_err(|e| format!("无法调用系统 tar.exe 解压: {e}"))?;
             if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let err = decode_system_output(&out.stderr).trim().to_string();
                 return Err(if err.is_empty() {
                     "解压失败，请检查压缩包格式或权限".to_string()
                 } else {
@@ -721,11 +795,7 @@ fn extract_single_from_tar<R: io::Read>(
         if entry.header().entry_type().is_dir() {
             continue;
         }
-        let raw_str = entry
-            .path()
-            .map_err(|e| format!("读取条目路径失败: {e}"))?
-            .to_string_lossy()
-            .to_string();
+        let raw_str = decode_archive_bytes(&entry.path_bytes());
         if normalize_archive_path(&raw_str).as_deref() == Some(norm_target) {
             let mut out =
                 File::create(out_file_path).map_err(|e| format!("创建临时文件失败: {e}"))?;
@@ -1035,5 +1105,15 @@ mod tests {
         assert_eq!(fs::read(out_dir.join("note.txt")).unwrap(), b"tar gz content");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_decode_gbk_chinese_archive_names() {
+        let gbk_path = b"\xd6\xd0\xce\xc4\xc4\xbf\xc2\xbc/\xb2\xe2\xca\xd4.txt";
+        let gbk_date = b"12\xd4\xc2 09 11:19";
+        assert_eq!(decode_archive_bytes(gbk_path), "中文目录/测试.txt");
+        assert_eq!(decode_system_output(gbk_path), "中文目录/测试.txt");
+        assert_eq!(decode_system_output(gbk_date), "12月 09 11:19");
     }
 }
